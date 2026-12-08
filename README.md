@@ -535,9 +535,10 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   inside it after a `::` or `/`: `std::fs` matches `std::fs::File` but not
   `std::fsx`, `net/http` matches `net/http/httptest`, and `fs` matches
   `fs/promises` and `node:fs`. Imports are matched as written (a leading
-  `::` aside), so an alias (`use git2 as g`) or a path through a module
-  brought in earlier (`use crate::explain::agent; agent::run()`) is not
-  caught: to keep a component out of another component, name it in
+  `::` aside). `use git2 as g;` is the import `git2`, so it is caught, but
+  a later path through the alias (`g::Repository::open()`) or through a
+  module brought in earlier (`use crate::explain::agent; agent::run()`) is
+  not: to keep a component out of another component, name it in
   `forbid_components`, which follows where imports resolve. Test code (`tests/`, `tests.rs`, `*_test.go`,
   `*.test.*`, `*.spec.*`, `__tests__/`, and Rust `#[cfg(test)]` modules) is
   skipped unless the boundary sets `include_tests = true`.
@@ -545,8 +546,11 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   breaking a rule: a dependency `allow_components` doesn't list, a source
   file no component claims or several do, an item a component `owns` that
   none of its files exports, or a `verified_by` file that is gone.
-- `ignore_paths` lists globs no check looks at; it defaults to lock files
-  and `target`, `node_modules`, `vendor`, `dist` and `build` trees.
+- `ignore_paths` lists globs no check looks at; it defaults to lock files,
+  `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
+  generated (`*.generated.*`), minified (`*.min.js`) and declaration
+  (`*.d.ts`) files. An item only an ignored file exports doesn't count as
+  owned.
 
 **What vert reads.** Imports, public items and tests, with compiled-in
 tree-sitter grammars; other languages are counted but not read.
@@ -572,7 +576,9 @@ import. It never needs the network.
 
 **`vert arch init`** writes `.vert/arch.toml`. It infers components from
 the files (the top-level modules, split further while one of them holds
-most of the code), then asks your coding agent once, read-only, to name
+most of the code), then asks your coding agent once, read-only (a
+`--explain-cmd` runs unconfined, with your own permissions, as it does to
+explain), to name
 their roles and propose flows, boundaries, invariants and decisions. The
 agent gets the inferred components, the dependencies between them, each
 component's main public items, and the README and agent notes (up to

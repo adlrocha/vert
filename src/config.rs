@@ -235,8 +235,8 @@ pub struct CheckArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchCommand {
     /// Write `.vert/arch.toml`: components inferred from the files, refined
-    /// by one read-only run of the coding agent into roles, flows,
-    /// boundaries, invariants and decisions.
+    /// by one run of the coding agent (read-only; a `--explain-cmd` runs
+    /// unconfined) into roles, flows, boundaries, invariants and decisions.
     Init {
         /// Any path inside the git repository.
         path: Option<PathBuf>,

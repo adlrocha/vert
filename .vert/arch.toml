@@ -116,7 +116,7 @@ reason = "Structural facts come from compiled-in grammars and small file reads, 
 [[boundaries]]
 id = "arch-has-no-ui"
 from = "arch"
-forbid_components = ["app", "ui", "watch"]
+forbid_components = ["app", "ui", "watch", "jobs"]
 reason = "The architecture check runs headless (vert check) as well as in the TUI"
 
 [[boundaries]]
@@ -146,7 +146,7 @@ verified_by = ["src/explain/mod.rs", "src/arch/bootstrap.rs"]
 
 [[invariants]]
 id = "agents-are-bounded"
-scope = ["explain", "jobs"]
+scope = ["explain", "jobs", "arch"]
 rule = "Every agent run has an explicit Access, a timeout and capped output, and is tracked in agent::Groups so it is stopped when vert exits"
 verified_by = ["src/explain/agent.rs"]
 

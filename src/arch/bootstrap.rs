@@ -132,10 +132,12 @@ pub fn skeleton(files: &[(String, FileFacts)], depth: usize) -> ArchModel {
             .next()
             .filter(|s| *s != ".")
             .unwrap_or("root");
-        let mut name = slug(short);
-        if model.components.contains_key(&name) {
-            name = slug(&key);
-        }
+        let mut taken: BTreeSet<String> = model.components.keys().cloned().collect();
+        let name = if taken.contains(&slug(short)) {
+            unique(&key, &mut taken)
+        } else {
+            slug(short)
+        };
         model.components.insert(
             name,
             Component {
@@ -223,6 +225,9 @@ pub fn prompt(
     if let Ok(matcher) = Matcher::new(skeleton) {
         let mut items: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (path, facts) in files {
+            if matcher.is_ignored(path) {
+                continue;
+            }
             let Some(c) = matcher.component_of(path) else {
                 continue;
             };
@@ -416,14 +421,22 @@ fn matches_any(pattern: &str, paths: &[&str]) -> bool {
     Matcher::new(&one).is_ok_and(|m| paths.iter().any(|f| m.component_of(f).is_some()))
 }
 
-/// The answer's components, with globs that match no file dropped, and
-/// components left with none.
+/// The answer's components, with globs that match no file `skeleton`
+/// checks (ignored files don't count) dropped, and components left with
+/// none.
 fn components(
     raw: Vec<RawComponent>,
-    files: &[(String, FileFacts)],
+    (files, skeleton): (&[(String, FileFacts)], &ArchModel),
     names: &mut Names,
 ) -> BTreeMap<String, Component> {
-    let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let Ok(matcher) = Matcher::new(skeleton) else {
+        return BTreeMap::new();
+    };
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| !matcher.is_ignored(p))
+        .collect();
     let mut out = BTreeMap::new();
     for c in raw {
         let globs: Vec<String> = c
@@ -583,7 +596,11 @@ pub fn from_agent(
         .map_err(|e| format!("the answer is not in the expected shape: {e}"))?;
     let mut names = Names::default();
     let mut model = ArchModel {
-        components: components(std::mem::take(&mut raw.components), files, &mut names),
+        components: components(
+            std::mem::take(&mut raw.components),
+            (files, skeleton),
+            &mut names,
+        ),
         ignore_paths: skeleton.ignore_paths.clone(),
         ..ArchModel::default()
     };
@@ -606,24 +623,7 @@ fn settle(model: &mut ArchModel, repo: &ast::Repo, files: &[(String, FileFacts)]
         return;
     };
     let report = checker.check(repo, files, false);
-    let mut exported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (path, facts) in files {
-        if let Some(c) = checker.matcher().component_of(path) {
-            exported
-                .entry(c)
-                .or_default()
-                .extend(facts.exports.iter().flat_map(|s| {
-                    [
-                        s.name.clone(),
-                        s.name
-                            .rsplit(['.', ':'])
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    ]
-                }));
-        }
-    }
+    let exported = checker.exported(files);
     let broken: BTreeSet<String> = report.violations.iter().map(|v| v.rule.clone()).collect();
     let edges = report.component_edges;
     for (name, c) in &mut model.components {
@@ -784,6 +784,54 @@ mod tests {
             "{:?}",
             model.components.keys()
         );
+    }
+
+    #[test]
+    fn colliding_module_names_each_get_a_free_name() {
+        let model = |paths: &[&str]| {
+            let files: Vec<(String, FileFacts)> = paths
+                .iter()
+                .map(|p| ((*p).to_owned(), facts(&[], &[])))
+                .collect();
+            skeleton(&files, 1)
+        };
+        // The root's files are named `root`, like a `root/` directory.
+        let m = model(&["main.go", "root/thing.go"]);
+        let got: Vec<(&str, &[String])> = m
+            .components
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.paths.as_slice()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("root", &["main.go".to_owned()][..]),
+                ("root-2", &["root/**".to_owned()][..]),
+            ]
+        );
+        let m = model(&["My App/x.go", "my-app/y.go"]);
+        assert_eq!(m.components.len(), 2, "{:?}", m.components.keys());
+    }
+
+    #[test]
+    fn ignored_files_neither_own_items_nor_make_components() {
+        let (_d, repo) = repo();
+        let mut files = files();
+        files.push(("src/app/types.d.ts".to_owned(), facts(&[], &["Ghost"])));
+        files.push(("vendor/lib.rs".to_owned(), facts(&[], &["Vendored"])));
+        let skel = skeleton(&files, 1);
+        let p = prompt(&skel, &files, &CheckReport::default(), &[], 0);
+        assert!(!p.contains("Ghost") && !p.contains("Vendored"), "{p}");
+        let answer = r#"{"components": [
+          {"name": "app", "paths": ["src/app.rs", "src/app/**"], "owns": ["App", "Ghost"]},
+          {"name": "third-party", "paths": ["vendor/**"]}
+        ]}"#;
+        let model = from_agent(answer, &skel, &repo, &files).expect("model");
+        assert_eq!(model.components["app"].owns, ["App"]);
+        assert!(!model.components.contains_key("third-party"));
+        let checker = Checker::new(&model).expect("checker");
+        let exported = checker.exported(&files);
+        assert!(exported["app"].contains("Msg") && !exported["app"].contains("Ghost"));
     }
 
     #[test]

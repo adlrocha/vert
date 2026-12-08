@@ -159,10 +159,13 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    /// Whether the check passes: no violations, and no drift when `strict`.
+    /// Whether the check passes: no violations and, when `strict`, no
+    /// drift and no source file left out past `--arch-max-files` (a check
+    /// that didn't read everything can't vouch for it).
     #[must_use]
     pub fn passes(&self, strict: bool) -> bool {
-        self.violations.is_empty() && (!strict || self.drift.is_empty())
+        self.violations.is_empty()
+            && (!strict || (self.drift.is_empty() && self.skipped_files == 0))
     }
 
     /// Records that `skipped` files were left out past `--arch-max-files`.
@@ -253,6 +256,25 @@ impl<'m> Checker<'m> {
         &self.matcher
     }
 
+    /// What each component's files export, by every name an `owns` entry
+    /// can use, the way a check counts it: ignored files and files in no
+    /// component left out.
+    #[must_use]
+    pub fn exported(&self, files: &[(String, FileFacts)]) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, facts) in files {
+            if self.matcher.is_ignored(path) {
+                continue;
+            }
+            if let Some(place) = self.matcher.place(path) {
+                out.entry(place.component)
+                    .or_default()
+                    .extend(exported_names(facts));
+            }
+        }
+        out
+    }
+
     /// The component an import resolved to `target` (a file, or a
     /// package directory) points into.
     fn target_component(&self, repo: &ast::Repo, target: &str) -> Option<String> {
@@ -336,13 +358,10 @@ impl<'m> Checker<'m> {
                 ),
             });
         }
-        let names = pass.exported.entry(from.clone()).or_default();
-        for s in &facts.exports {
-            names.insert(s.name.clone());
-            if let Some(last) = s.name.rsplit(['.', ':']).next() {
-                names.insert(last.to_owned());
-            }
-        }
+        pass.exported
+            .entry(from.clone())
+            .or_default()
+            .extend(exported_names(facts));
         let test_file = self.matcher.is_test(path);
         for import in &facts.imports {
             let test = test_file || import.in_test;
@@ -530,10 +549,20 @@ impl<'m> Checker<'m> {
     }
 }
 
-/// The source files of the repository at `root`, as `/`-separated
-/// relative paths in name order: `.gitignore`d and hidden files left out,
-/// at most `max` of them. Returns the files and how many were left out
-/// past `max`.
+/// The names an `owns` entry can use for what `facts` exports: each
+/// item's full name, and the part after its last `::` or `.`.
+pub fn exported_names(facts: &FileFacts) -> impl Iterator<Item = String> + '_ {
+    facts.exports.iter().flat_map(|s| {
+        let last = s.name.rsplit(['.', ':']).next().unwrap_or_default();
+        [s.name.clone(), last.to_owned()]
+    })
+}
+
+/// The files of the repository at `root`, as `/`-separated relative paths
+/// in name order: `.gitignore`d and hidden files left out, and at most
+/// `max` of those vert reads (Rust, TypeScript, JavaScript and Go); other
+/// files are listed but don't count. Returns the files and how many it
+/// reads were left out past `max`.
 #[must_use]
 pub fn list_files(root: &Path, max: usize) -> (Vec<String>, usize) {
     let mut files: Vec<String> = ignore::WalkBuilder::new(root)
@@ -548,8 +577,17 @@ pub fn list_files(root: &Path, max: usize) -> (Vec<String>, usize) {
         })
         .collect();
     files.sort();
-    let skipped = files.len().saturating_sub(max);
-    files.truncate(max);
+    let mut read = 0;
+    let mut skipped = 0;
+    files.retain(|f| {
+        if ast::Language::of(f).is_none() {
+            return true;
+        }
+        read += 1;
+        let keep = read <= max;
+        skipped += usize::from(!keep);
+        keep
+    });
     (files, skipped)
 }
 
@@ -565,6 +603,22 @@ pub fn scan(repo: &ast::Repo, files: &[String]) -> Vec<(String, FileFacts)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_vert_reads_count_toward_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for f in ["a.json", "b.rs", "c.json", "d.go", "e.ts", "f.md"] {
+            std::fs::write(dir.path().join(f), "x").expect("write");
+        }
+        let (files, skipped) = list_files(dir.path(), 2);
+        assert_eq!(files, ["a.json", "b.rs", "c.json", "d.go", "f.md"]);
+        assert_eq!(skipped, 1);
+        let mut report = CheckReport::default();
+        assert!(report.passes(true));
+        report.truncated(skipped);
+        assert!(report.passes(false), "a truncated scan fails only --strict");
+        assert!(!report.passes(true));
+    }
 
     #[test]
     fn a_truncated_scan_reports_no_missing_owned_items() {

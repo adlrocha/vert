@@ -19,7 +19,18 @@ use crate::ast;
 use crate::config::{ArchCommand, CheckArgs, Config, Open};
 use crate::explain::agent::Groups;
 use crate::git::{self, Target, versions::Versions};
-use crate::jobs::describe;
+
+/// `e` and the errors under it, as one line.
+fn describe(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
 
 /// Exit code for a check that found what it fails on.
 const FAILED: u8 = 1;
@@ -340,7 +351,16 @@ fn init(
             plural(model.boundaries.len(), "boundary"),
             plural(model.invariants.len(), "invariant"),
             plural(model.decisions.len(), "decision"),
-            render(&report, Source::Committed, "whole repository", false),
+            render(
+                &report,
+                if cache {
+                    Source::Cached
+                } else {
+                    Source::Committed
+                },
+                "whole repository",
+                false
+            ),
             if cache {
                 "Run `vert check --cached` to check against it."
             } else {
@@ -597,6 +617,8 @@ reason = "App stays pure"
         assert_eq!(ok, Ok(true), "{text}");
         assert!(text.contains("Cached the model"), "{text}");
         assert!(text.contains("vert check --cached"), "{text}");
+        assert!(text.contains("vert check · cached model"), "{text}");
+        assert!(!text.contains(MODEL_PATH), "{text}");
         assert!(
             !t.path().join(MODEL_PATH).exists(),
             "the repository is untouched"
