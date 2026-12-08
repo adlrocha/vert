@@ -101,7 +101,7 @@ fn opens_on_the_branches_tab() {
     let (mut app, effects) = App::new(info(), 1, 1000, 0, false);
     assert_eq!(app.tab, Tab::Branches);
     assert_eq!(effects, [Effect::LoadCommits, Effect::LoadWorktree]);
-    assert_eq!(app.open_tab(), [Effect::LoadBranches]);
+    assert_eq!(app.open_tab(), [Effect::LoadBranches, Effect::LoadArch]);
     app.tab = Tab::Feed;
     assert_eq!(app.open_tab(), [], "the feed is already loading");
 }
@@ -346,6 +346,8 @@ fn tabs_help_and_quit() {
     app.update(ch('1'));
     assert_eq!(app.tab, Tab::Branches);
     app.update(key(KeyCode::BackTab));
+    assert_eq!(app.tab, Tab::Arch);
+    app.update(key(KeyCode::BackTab));
     assert_eq!(app.tab, Tab::Search);
     app.update(key(KeyCode::Esc));
     app.update(ch('2'));
@@ -362,7 +364,10 @@ fn tabs_help_and_quit() {
     );
     assert_eq!(app.update(Msg::Key(release)), []);
     let tab_names: Vec<_> = Tab::ALL.iter().map(|t| t.title()).collect();
-    assert_eq!(tab_names, ["Branches", "Feed", "Hotspots", "Search"]);
+    assert_eq!(
+        tab_names,
+        ["Branches", "Feed", "Hotspots", "Search", "Arch"]
+    );
 }
 
 #[test]

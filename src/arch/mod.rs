@@ -8,10 +8,12 @@
 //! code to the model deterministically, from the facts [`crate::ast`]
 //! reads, and [`cli`] runs it as `vert check` and `vert arch`.
 
+pub mod ask;
 pub mod bootstrap;
 pub mod cache;
 pub mod check;
 pub mod cli;
+pub mod guard;
 pub mod model;
 
 use std::path::{Path, PathBuf};

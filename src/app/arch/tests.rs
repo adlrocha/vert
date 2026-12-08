@@ -1,0 +1,549 @@
+use std::time::Duration;
+
+use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+
+use super::*;
+use crate::app::{Msg, View};
+use crate::arch::Settings;
+use crate::explain::Explainer;
+use crate::explain::agent::Agent;
+use crate::fix::Fixer;
+use crate::git::RepoInfo;
+use crate::git::testutil::TestRepo;
+use crate::watch::Change;
+
+const MODEL: &str = r#"version = 1
+
+[components.app]
+paths = ["src/app.rs"]
+role = "State"
+owns = ["App"]
+
+[components.jobs]
+paths = ["src/jobs.rs"]
+role = "I/O"
+
+[components.lib]
+paths = ["src/lib.rs"]
+
+[[flows]]
+id = "loop"
+steps = ["app", "jobs"]
+summary = "Effects run"
+
+[[boundaries]]
+id = "pure"
+from = "app"
+forbid_imports = ["std::fs"]
+reason = "stay pure"
+
+[[invariants]]
+id = "inv"
+scope = ["app"]
+rule = "holds"
+
+[[decisions]]
+id = "d"
+summary = "decided"
+"#;
+
+/// A repository with `model` committed (or none), read against it, with
+/// one violation of `pure` and an unmapped file.
+fn analysis(model: Option<&str>) -> (TestRepo, Box<Analysis>) {
+    let t = TestRepo::new();
+    t.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    t.write("src/lib.rs", "mod app;\nmod jobs;\n");
+    t.write("src/app.rs", "use std::fs;\npub struct App;\n");
+    t.write("src/jobs.rs", "pub fn run() {}\n");
+    t.write("src/extra.rs", "pub fn x() {}\n");
+    if let Some(m) = model {
+        t.write(crate::arch::MODEL_PATH, m);
+    }
+    let settings = Settings {
+        cache: None,
+        max_files: 100,
+        depth: 1,
+    };
+    let repo = crate::git::open(t.path()).expect("repo");
+    let a = crate::arch::analyze(t.path(), repo.commondir(), &settings).expect("analysis");
+    (t, Box::new(a))
+}
+
+fn app(agent: bool) -> App {
+    let (mut app, _) = App::new(
+        RepoInfo {
+            name: "x".to_owned(),
+            branch: None,
+        },
+        1,
+        100,
+        1_000_000,
+        false,
+    );
+    if agent {
+        app.set_explainer(&Ok(Explainer {
+            agent: Agent::Pi,
+            model: None,
+            timeout: Duration::from_secs(1),
+            max_diff_bytes: 1,
+            cache: None,
+        }));
+        app.set_fixer(&Ok(Fixer {
+            commit: true,
+            agent: Agent::Claude,
+            model: None,
+            timeout: Duration::from_secs(1),
+            max_excerpt_bytes: 1 << 10,
+        }));
+    } else {
+        app.set_explainer(&Err("no agent found".to_owned()));
+    }
+    app
+}
+
+fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    app.update(Msg::Key(KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    }))
+}
+
+fn select(app: &mut App, item: ArchItem) {
+    let i = app
+        .arch
+        .items()
+        .iter()
+        .position(|it| *it == item)
+        .expect("item shown");
+    app.arch.pos.selected = i;
+}
+
+#[test]
+fn the_tab_loads_the_architecture_once() {
+    let mut app = app(false);
+    assert_eq!(press(&mut app, KeyCode::Char('5')), [Effect::LoadArch]);
+    assert_eq!(app.tab, Tab::Arch);
+    assert!(app.arch.loading());
+    assert_eq!(press(&mut app, KeyCode::Char('r')), []);
+    // A load is under way: `r` queues one more, run when it is done.
+    let (_t, a) = analysis(Some(MODEL));
+    let effects = app.update(Msg::ArchLoaded(Ok(a)));
+    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+    app.update(Msg::ArchLoaded(Err("broken model".to_owned())));
+    assert_eq!(app.arch.error.as_deref(), Some("broken model"));
+    assert!(app.arch.analysis.is_some(), "the last good read stays");
+    // Switching tabs keeps it; coming back doesn't read again.
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(press(&mut app, KeyCode::Char('5')), []);
+    assert_eq!(Tab::Arch.title(), "Arch");
+}
+
+#[test]
+fn the_outline_and_its_stops_follow_the_model() {
+    let mut app = app(false);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    assert_eq!(
+        app.arch.items(),
+        [
+            ArchItem::Map,
+            ArchItem::Boundary(0),
+            ArchItem::Invariants,
+            ArchItem::Component(0),
+            ArchItem::Component(1),
+            ArchItem::Component(2),
+            ArchItem::Flow(0),
+            ArchItem::Decisions,
+            ArchItem::Drift,
+        ]
+    );
+    assert_eq!(app.arch.component_files["app"], ["src/app.rs"]);
+    select(&mut app, ArchItem::Boundary(0));
+    let stops = app.arch.stops();
+    assert_eq!(stops.len(), 1);
+    assert_eq!((stops[0].path.as_str(), stops[0].line), ("src/app.rs", 1));
+    assert!(stops[0].violation.is_some());
+    select(&mut app, ArchItem::Drift);
+    assert!(
+        app.arch.stops().iter().any(|s| s.path == "src/extra.rs"),
+        "the unmapped file is a stop"
+    );
+    select(&mut app, ArchItem::Map);
+    assert_eq!(app.arch.stops(), []);
+    // ⏎ on the outline moves to the stops; ⏎ there opens the file.
+    select(&mut app, ArchItem::Component(0));
+    assert_eq!(press(&mut app, KeyCode::Enter), []);
+    assert_eq!(app.arch.pane, Pane::Detail);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        [Effect::OpenFile {
+            path: "src/app.rs".to_owned(),
+            line: 1,
+            marks: std::collections::BTreeSet::new(),
+            root: None,
+        }]
+    );
+    // j/k move between stops, h goes back, j moves the outline.
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.arch.target, 0, "one file: nowhere to go");
+    press(&mut app, KeyCode::Char('J'));
+    press(&mut app, KeyCode::Char('h'));
+    assert_eq!(app.arch.pane, Pane::Outline);
+    let before = app.arch.pos.selected;
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.arch.pos.selected, before + 1);
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.arch.pane, Pane::Detail);
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('k'));
+}
+
+#[test]
+fn without_a_model_the_agent_describes_it_once() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, scan) = analysis(None);
+    assert_eq!(scan.source, Source::Scan);
+    let effects = app.update(Msg::ArchLoaded(Ok(scan.clone())));
+    assert_eq!(effects, [Effect::BootstrapArch]);
+    assert_eq!(app.arch.describing, Some(1_000_000));
+    // While it works, `g` doesn't ask twice.
+    assert_eq!(press(&mut app, KeyCode::Char('g')), []);
+    app.update(Msg::ArchBootstrapped(Err("timed out\u{1b}[2J".to_owned())));
+    assert_eq!(app.arch.describing, None);
+    let notice = app.notice.clone().unwrap_or_default();
+    assert!(notice.contains("timed out") && !notice.contains('\u{1b}'));
+    // Failed once: reading again or reopening the tab doesn't ask again…
+    app.update(Msg::ArchLoaded(Ok(scan.clone())));
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(press(&mut app, KeyCode::Char('5')), []);
+    // …but `g` does.
+    assert_eq!(press(&mut app, KeyCode::Char('g')), [Effect::BootstrapArch]);
+    let (_t, cached) = analysis(Some(MODEL));
+    let cached = Box::new(Analysis {
+        source: Source::Cached,
+        ..*cached
+    });
+    app.update(Msg::ArchBootstrapped(Ok(cached)));
+    assert!(app.notice.as_deref().is_some_and(|n| n.contains("cache")));
+    assert_eq!(
+        app.arch.analysis.as_ref().map(|a| a.source),
+        Some(Source::Cached)
+    );
+}
+
+#[test]
+fn a_cached_or_committed_model_or_no_agent_asks_nothing() {
+    for (agent, source) in [
+        (true, Source::Cached),
+        (true, Source::Committed),
+        (false, Source::Scan),
+    ] {
+        let mut app = app(agent);
+        press(&mut app, KeyCode::Char('5'));
+        let (_t, a) = analysis(Some(MODEL));
+        let effects = app.update(Msg::ArchLoaded(Ok(Box::new(Analysis { source, ..*a }))));
+        assert!(!effects.contains(&Effect::BootstrapArch), "{source:?}");
+    }
+    let mut app = app(false);
+    press(&mut app, KeyCode::Char('g'));
+    let (_t, a) = analysis(None);
+    app.update(Msg::ArchLoaded(Ok(a)));
+    app.tab = Tab::Arch;
+    assert_eq!(press(&mut app, KeyCode::Char('g')), []);
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("no agent found"))
+    );
+}
+
+#[test]
+fn writing_the_model_asks_before_replacing_the_committed_one() {
+    let mut app = app(false);
+    press(&mut app, KeyCode::Char('5'));
+    assert_eq!(
+        press(&mut app, KeyCode::Char('w')),
+        [],
+        "nothing loaded yet"
+    );
+    let (_t, a) = analysis(Some(MODEL));
+    let model = a.model.clone();
+    app.update(Msg::ArchLoaded(Ok(a)));
+    assert_eq!(press(&mut app, KeyCode::Char('w')), []);
+    assert!(app.arch.confirm_export);
+    assert_eq!(press(&mut app, KeyCode::Char('n')), []);
+    assert!(!app.arch.confirm_export);
+    press(&mut app, KeyCode::Char('w'));
+    assert_eq!(
+        press(&mut app, KeyCode::Char('y')),
+        [Effect::ExportArch(Box::new(model.clone()))]
+    );
+    // A cached model is written at once.
+    if let Some(a) = app.arch.analysis.as_mut() {
+        a.source = Source::Cached;
+    }
+    assert_eq!(
+        press(&mut app, KeyCode::Char('w')),
+        [Effect::ExportArch(Box::new(model))]
+    );
+    let effects = app.update(Msg::ArchExported(Ok(".vert/arch.toml".to_owned())));
+    assert_eq!(effects, [Effect::LoadArch]);
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("commit it yourself"))
+    );
+    app.update(Msg::ArchLoaded(Err("x".to_owned())));
+    assert_eq!(
+        app.update(Msg::ArchExported(Err("read-only".to_owned()))),
+        []
+    );
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("read-only"))
+    );
+}
+
+#[test]
+fn questions_are_written_sent_and_answered() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.arch.question.is_none(), "nothing loaded yet");
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.arch.question.as_deref(), Some(""));
+    assert_eq!(press(&mut app, KeyCode::Enter), []);
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Write a question"))
+    );
+    for c in "Why?x".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Backspace);
+    let effects = press(&mut app, KeyCode::Enter);
+    let [Effect::AskArch(asked)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(asked.question, "Why?");
+    assert!(app.arch.asking.is_some());
+    press(&mut app, KeyCode::Char('a'));
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("still answering"))
+    );
+    app.update(Msg::ArchAnswered {
+        question: "Why?".to_owned(),
+        result: Ok("Because.".to_owned()),
+    });
+    assert_eq!(app.arch.item(), Some(ArchItem::Question(0)));
+    // An answer on another tab is announced; a failure says why.
+    press(&mut app, KeyCode::Char('2'));
+    app.update(Msg::ArchAnswered {
+        question: "And?".to_owned(),
+        result: Ok("So.".to_owned()),
+    });
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Arch tab"))
+    );
+    app.update(Msg::ArchAnswered {
+        question: "Hm?".to_owned(),
+        result: Err("agent died".to_owned()),
+    });
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("agent died"))
+    );
+    assert_eq!(app.arch.answers.len(), 2);
+    // esc drops a question being written.
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.arch.question.is_none());
+    let no_agent = &mut self::app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    no_agent.update(Msg::ArchLoaded(Ok(a)));
+    no_agent.tab = Tab::Arch;
+    press(no_agent, KeyCode::Char('a'));
+    assert!(no_agent.arch.question.is_none());
+}
+
+#[test]
+fn f_drafts_a_fix_of_the_violation_selected() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    select(&mut app, ArchItem::Map);
+    press(&mut app, KeyCode::Char('f'));
+    assert!(app.fix.draft.is_none());
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Select a boundary violation"))
+    );
+    // From the outline, a boundary with one violation is enough.
+    select(&mut app, ArchItem::Boundary(0));
+    press(&mut app, KeyCode::Char('f'));
+    let draft = app.fix.draft.as_ref().expect("draft");
+    assert_eq!(draft.request.place.as_deref(), Some("src/app.rs:1"));
+    assert!(
+        draft.request.feedback.contains("`pure`"),
+        "{}",
+        draft.request.feedback
+    );
+    assert!(draft.request.feedback.contains("std::fs"));
+    assert!(draft.request.excerpt.contains("src/app.rs:1: std::fs"));
+    // Once it is fixed, the architecture is read again.
+    app.fix.draft = None;
+    let effects = app.update(Msg::Fixed {
+        id: 99,
+        result: Err("x".to_owned()),
+    });
+    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+}
+
+#[test]
+fn badges_are_checked_for_changes_against_a_model() {
+    let mut app = app(false);
+    app.arch.max_checks = 2;
+    let wt = Entry::uncommitted();
+    // No model yet: nothing to check against.
+    assert_eq!(app.update(Msg::Worktree(Ok(Some(wt.clone())))), []);
+    let (_t, scan) = analysis(None);
+    assert_eq!(app.update(Msg::ArchLoaded(Ok(scan))), []);
+    let (_t, a) = analysis(Some(MODEL));
+    let effects = app.update(Msg::ArchLoaded(Ok(a)));
+    let [Effect::CheckEntries(entries)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, wt.id);
+    let mut c = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
+    c.id = "c1".to_owned();
+    // A pass is under way: the commits wait for it.
+    assert_eq!(app.update(Msg::Commits(Ok(vec![c.clone()]))), []);
+    let badge = Badge {
+        violations: 1,
+        drift: 0,
+        api: 2,
+    };
+    let effects = app.update(Msg::EntriesChecked(vec![(wt.id.clone(), badge)]));
+    let [Effect::CheckEntries(entries)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(entries[0].id, "c1");
+    assert_eq!(app.arch.badges[&wt.id], badge);
+    app.update(Msg::EntriesChecked(Vec::new()));
+    // A branch's changes are checked when the branch list comes.
+    let mut tip = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
+    tip.id = "branch:feat".to_owned();
+    let list = crate::git::branches::Branches {
+        base: None,
+        branches: vec![crate::git::branches::Branch {
+            name: "feat".to_owned(),
+            branch: Some("feat".to_owned()),
+            remote: false,
+            ahead_behind: Some((1, 0)),
+            changes: Some(tip),
+            worktree: None,
+        }],
+    };
+    let effects = app.update(Msg::Branches(Ok(list)));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CheckEntries(v) if v[0].id == "branch:feat")),
+        "{effects:?}"
+    );
+    app.update(Msg::EntriesChecked(Vec::new()));
+    // A commit is checked once; uncommitted work again as it changes.
+    let effects = app.update(Msg::Worktree(Ok(Some(wt))));
+    assert!(matches!(effects.as_slice(), [Effect::CheckEntries(e)] if e.len() == 1));
+}
+
+#[test]
+fn the_model_file_changing_reads_the_architecture_again() {
+    let mut app = app(false);
+    let effects = app.update(Msg::Changed([Change::Arch].into()));
+    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    // Code changing matters to the Arch tab only while it is on screen.
+    let effects = app.update(Msg::Changed([Change::Workdir].into()));
+    assert!(!effects.contains(&Effect::LoadArch));
+    app.tab = Tab::Arch;
+    let effects = app.update(Msg::Changed([Change::Workdir].into()));
+    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+}
+
+#[test]
+fn a_change_check_is_kept_for_its_explanation() {
+    let mut app = app(false);
+    app.update(Msg::ChangeChecked {
+        key: 7,
+        guard: Some(Box::new(Guard::default())),
+    });
+    assert!(app.arch.guards[&7].is_some());
+    app.update(Msg::ChangeChecked {
+        key: 8,
+        guard: None,
+    });
+    assert!(app.arch.guards[&8].is_none());
+    assert!(matches!(app.views.last(), None | Some(View::Detail(_))));
+}
+
+#[test]
+fn components_know_their_branches_and_recent_commits() {
+    let mut app = app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    let mut c = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
+    c.time = app.now - 60;
+    c.files = vec![crate::git::FileStat {
+        path: "src/app.rs".to_owned(),
+        old_path: None,
+        status: crate::git::FileStatus::Modified,
+        added: 1,
+        removed: 0,
+        binary: false,
+    }];
+    let mut old = c.clone();
+    old.time = app.now - ACTIVITY_SECS - 1;
+    app.feed.commits = vec![c, old];
+    assert_eq!(app.component_activity("app"), 1);
+    assert_eq!(app.component_activity("jobs"), 0);
+    assert_eq!(app.component_activity("nope"), 0);
+    assert_eq!(app.component_branches("app"), Vec::<String>::new());
+    assert_eq!(app.component_branches("nope"), Vec::<String>::new());
+}
+
+#[test]
+fn a_violation_request_names_the_rule_and_why() {
+    let v = Violation {
+        path: "src/app.rs".to_owned(),
+        line: 3,
+        rule: "pure".to_owned(),
+        kind: crate::arch::check::ViolationKind::ForbiddenComponent,
+        import: "crate::jobs::run".to_owned(),
+        from: "app".to_owned(),
+        target: Some("jobs".to_owned()),
+        reason: "App stays pure.".to_owned(),
+    };
+    assert_eq!(
+        violation_request(&v),
+        "This breaks the architecture rule `pure`: app must not use crate::jobs::run (part of jobs), because App stays pure. Remove the dependency without changing behaviour, moving the work to where the rule allows it."
+    );
+}

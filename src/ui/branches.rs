@@ -120,8 +120,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         .map(|(i, r)| {
             let selected = offset + i == selected;
             let width = usize::from(inner.width);
+            let badge = r
+                .changes()
+                .and_then(|e| app.arch.badges.get(&e.id).copied());
             highlight(
-                row(r, flag(r, overlaps), columns, selected, width, app.now),
+                row(
+                    r,
+                    (flag(r, overlaps), badge),
+                    columns,
+                    selected,
+                    width,
+                    app.now,
+                ),
                 selected,
                 width,
             )
@@ -283,7 +293,7 @@ fn counts(r: &Row<'_>) -> (u64, u64) {
 
 fn row(
     r: &Row<'_>,
-    marked: Option<(String, Style)>,
+    (marked, badge): (Option<(String, Style)>, Option<crate::arch::guard::Badge>),
     c: Columns,
     selected: bool,
     width_total: usize,
@@ -338,7 +348,7 @@ fn row(
     if show_chips {
         desc_w -= c.chips + 2;
     }
-    let mut desc = Vec::new();
+    let mut desc = super::badge_spans(badge);
     if let Some(p) = r.pull {
         desc.push(Span::styled(
             format!("#{} ", p.number),

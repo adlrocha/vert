@@ -109,8 +109,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         .map(|(i, e)| {
             let width = usize::from(inner.width);
             let fresh = app.feed.fresh.contains(&e.id);
+            let badge = app.arch.badges.get(&e.id).copied();
             highlight(
-                row(e, columns, i == selected, fresh, width, app.now),
+                row(e, columns, (i == selected, fresh, badge), width, app.now),
                 i == selected,
                 width,
             )
@@ -196,8 +197,7 @@ const MIN_SUBJECT_W: usize = 24;
 fn row(
     entry: &Entry,
     columns: Columns,
-    selected: bool,
-    fresh: bool,
+    (selected, fresh, badge): (bool, bool, Option<crate::arch::guard::Badge>),
     width: usize,
     now: i64,
 ) -> Line<'static> {
@@ -231,6 +231,7 @@ fn row(
         },
         Span::raw("  "),
     ];
+    left.extend(super::badge_spans(badge));
 
     // Right-hand fixed columns: stats, churn bar, file count.
     let counts = stat_spans(entry.added, entry.removed);

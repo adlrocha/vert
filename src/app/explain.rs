@@ -21,6 +21,11 @@ use crate::ui::detail::build_diff;
 pub enum Item {
     /// The intent and the diagram.
     Overview,
+    /// What vert's architecture check found, and the agent's judgement
+    /// against the invariants.
+    Guardrails,
+    /// What the program does differently.
+    Behaviors,
     /// A step of the reading order.
     Step(usize),
     /// Everything the agent asks a reviewer to double-check.
@@ -42,10 +47,11 @@ pub enum Status {
     Failed(String),
 }
 
-/// Which side of the explain view has focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which side of the explain view (or the Arch tab) has focus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Pane {
     /// The outline of items.
+    #[default]
     Outline,
     /// The selected item's text and code pointers.
     Detail,
@@ -109,6 +115,65 @@ pub struct Stop<'a> {
     pub pointer: Option<&'a Ref>,
     /// The concern it belongs to, on *Concerns*.
     pub concern: Option<usize>,
+    /// The guardrail it is, on *Guardrails*: an index into [`guard_marks`].
+    pub guard: Option<usize>,
+}
+
+/// A boundary violation or a strained invariant, on *Guardrails*: what can
+/// be marked and fixed like a concern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardMark {
+    /// What its mark and fix status are kept by.
+    pub key: String,
+    /// The file it is in, if known.
+    pub path: Option<String>,
+    /// The line, if known.
+    pub line: Option<usize>,
+    /// What a fix of it asks the agent.
+    pub request: String,
+}
+
+/// The guardrails of `e` that can be marked and fixed: each boundary
+/// violation vert found, then each invariant the agent saw violated or
+/// strained.
+#[must_use]
+pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
+    let violations = e
+        .guard
+        .iter()
+        .flat_map(|g| &g.report.violations)
+        .map(|v| GuardMark {
+            key: format!("rule:{}@{}:{}:{}", v.rule, v.path, v.line, v.import),
+            path: Some(v.path.clone()),
+            line: Some(v.line),
+            request: format!(
+                "{}:{}: {}",
+                v.path,
+                v.line,
+                crate::app::violation_request(v)
+            ),
+        });
+    let invariants = e
+        .invariant_checks
+        .iter()
+        .filter(|c| c.status.fixable())
+        .map(|c| GuardMark {
+            key: format!("invariant:{}", c.id),
+            path: c.refs.first().map(|r| r.path.clone()),
+            line: None,
+            request: format!(
+                "The change strains the invariant `{}`: {} ({}). Make it hold again.",
+                c.id,
+                c.rule.trim_end_matches('.'),
+                c.detail.trim_end_matches('.')
+            ),
+        });
+    violations.chain(invariants).collect()
+}
+
+/// Whether `e` has anything for *Guardrails*.
+fn has_guardrails(e: &Explanation) -> bool {
+    e.guard.is_some() || !e.invariant_checks.is_empty()
 }
 
 impl ExplainView {
@@ -171,10 +236,15 @@ impl ExplainView {
 /// unexplained hunks when there are any, then the follow-up questions.
 #[must_use]
 pub fn items(e: &Explanation) -> Vec<Item> {
+    let blind = !e.unexplained.is_empty()
+        || !e.unaccounted_symbols.is_empty()
+        || !e.unaccounted_edges.is_empty();
     std::iter::once(Item::Overview)
+        .chain(has_guardrails(e).then_some(Item::Guardrails))
+        .chain((!e.behaviors.is_empty()).then_some(Item::Behaviors))
         .chain((0..e.steps.len()).map(Item::Step))
         .chain((!e.concerns.is_empty()).then_some(Item::Concerns))
-        .chain((!e.unexplained.is_empty()).then_some(Item::Unexplained))
+        .chain(blind.then_some(Item::Unexplained))
         .chain((0..e.questions.len()).map(Item::Question))
         .collect()
 }
@@ -208,6 +278,21 @@ pub fn stops(e: &Explanation, item: Item) -> Vec<Stop<'_>> {
             .get(i)
             .map_or_else(Vec::new, |s| s.refs.iter().collect())),
         Item::Unexplained => at(e.unexplained.iter().collect()),
+        Item::Behaviors => at(e.behaviors.iter().flat_map(|b| &b.refs).collect()),
+        Item::Guardrails => {
+            let invariants = e.invariant_checks.iter().filter(|c| c.status.fixable());
+            let violations = e.guard.iter().flat_map(|g| &g.report.violations);
+            violations
+                .map(|_| None)
+                .chain(invariants.map(|c| c.refs.first()))
+                .enumerate()
+                .map(|(i, pointer)| Stop {
+                    pointer,
+                    concern: None,
+                    guard: Some(i),
+                })
+                .collect()
+        }
         Item::Question(i) => at(e
             .questions
             .get(i)
@@ -225,6 +310,7 @@ pub fn stops(e: &Explanation, item: Item) -> Vec<Stop<'_>> {
                 pointers.into_iter().map(move |pointer| Stop {
                     pointer,
                     concern: Some(i),
+                    guard: None,
                 })
             })
             .collect(),
@@ -237,6 +323,7 @@ fn at(refs: Vec<&Ref>) -> Vec<Stop<'_>> {
         .map(|r| Stop {
             pointer: Some(r),
             concern: None,
+            guard: None,
         })
         .collect()
 }
@@ -458,16 +545,31 @@ impl App {
 
     /// Asks the agent about a diff, unless it is already working on it.
     fn ask(&mut self, key: u64, entry: &Entry, files: &[FileDiff], fresh: bool) -> Vec<Effect> {
-        if self.explain.asking.insert(key) {
-            vec![Effect::Explain {
-                key,
-                entry: Box::new(self.rooted(entry)),
-                files: files.to_vec(),
-                fresh,
-            }]
-        } else {
-            Vec::new()
+        if !self.explain.asking.insert(key) {
+            return Vec::new();
         }
+        let entry = Box::new(self.rooted(entry));
+        let mut effects = vec![Effect::Explain {
+            key,
+            entry: entry.clone(),
+            files: files.to_vec(),
+            fresh,
+        }];
+        // Shown while the agent works; the check is instant and offline,
+        // and needs a model.
+        let modelled = self
+            .arch
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.source != crate::arch::Source::Scan);
+        if modelled && (fresh || !self.arch.guards.contains_key(&key)) {
+            effects.push(Effect::CheckChange {
+                key,
+                entry,
+                files: files.to_vec(),
+            });
+        }
+        effects
     }
 
     /// An agent answered about the diff `key`.
@@ -551,7 +653,17 @@ impl App {
             (KeyCode::PageDown, _) => scroll(v, half * 2),
             (KeyCode::PageUp, _) => scroll(v, -half * 2),
             (KeyCode::Enter | KeyCode::Char('o'), _) => {
-                if let Some(r) = v.stop().and_then(|s| s.pointer).cloned() {
+                let stop = v.stop();
+                let place = stop.and_then(|s| s.pointer).cloned().or_else(|| {
+                    let i = stop?.guard?;
+                    let mark = guard_marks(v.explanation()?).into_iter().nth(i)?;
+                    Some(Ref {
+                        path: mark.path?,
+                        hunk: None,
+                        label: String::new(),
+                    })
+                });
+                if let Some(r) = place {
                     self.jump(&r);
                 }
             }
@@ -746,17 +858,26 @@ impl App {
         let Some(View::Explain(v)) = self.views.last_mut() else {
             return;
         };
-        let Some(i) = v.stop().and_then(|s| s.concern) else {
-            if v.explanation().is_some() {
-                self.notice = Some("Marking is for concerns: select one first".to_owned());
+        let stop = v.stop();
+        let concern = match (stop.and_then(|s| s.concern), stop.and_then(|s| s.guard)) {
+            (Some(i), _) => v
+                .explanation()
+                .and_then(|e| e.concerns.get(i))
+                .map(concern_key)
+                .unwrap_or_default(),
+            (None, Some(i)) => v
+                .explanation()
+                .and_then(|e| guard_marks(e).into_iter().nth(i))
+                .map(|m| m.key)
+                .unwrap_or_default(),
+            (None, None) => {
+                if v.explanation().is_some() {
+                    self.notice =
+                        Some("Marking is for concerns and guardrails: select one first".to_owned());
+                }
+                return;
             }
-            return;
         };
-        let concern = v
-            .explanation()
-            .and_then(|e| e.concerns.get(i))
-            .map(concern_key)
-            .unwrap_or_default();
         if matches!(
             self.explain.concern_fix(v.key, &concern),
             Some(ConcernFix::Fixing { .. })
@@ -1034,6 +1155,7 @@ mod tests {
             unexplained: vec![r("docs/x.md", Some(0))],
             dropped: 0,
             questions: Vec::new(),
+            ..Explanation::default()
         }
     }
 

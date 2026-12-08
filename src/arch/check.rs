@@ -297,7 +297,10 @@ impl<'m> Checker<'m> {
 
     /// The component an import resolved to `target` (a file, or a
     /// package directory) points into.
-    fn target_component(&self, repo: &ast::Repo, target: &str) -> Option<String> {
+    /// The component a resolved import `target` (a file or directory)
+    /// points into.
+    #[must_use]
+    pub fn target_component(&self, repo: &ast::Repo, target: &str) -> Option<String> {
         self.matcher.component_of(target).or_else(|| {
             repo.is_dir(target)
                 .then(|| repo.representative(target))

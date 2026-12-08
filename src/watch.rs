@@ -16,6 +16,9 @@ pub enum Change {
     Refs,
     /// Files in the working tree changed: reload uncommitted changes.
     Workdir,
+    /// The architecture model (`.vert/arch.toml`) changed: read the
+    /// repository against it again, and reload uncommitted changes.
+    Arch,
 }
 
 /// Locations relevant to classifying events.
@@ -54,6 +57,9 @@ impl Layout {
         let rel = path.strip_prefix(&self.workdir).ok()?;
         if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == ".git") {
             return None;
+        }
+        if rel == Path::new(crate::arch::MODEL_PATH) {
+            return Some(Change::Arch);
         }
         (!is_ignored(rel)).then_some(Change::Workdir)
     }
@@ -194,6 +200,7 @@ mod tests {
             ("/repo/.git/objects/ab/cdef", None),
             ("/repo/.git/index.lock", None),
             ("/repo/src/main.rs", Some(Change::Workdir)),
+            ("/repo/.vert/arch.toml", Some(Change::Arch)),
             ("/repo", None),
             ("/elsewhere/file", None),
             ("/repo/sub/.git/HEAD", None),

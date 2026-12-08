@@ -170,6 +170,12 @@ pub struct Config {
     /// (`vert check`, `vert arch`); the rest are left out.
     #[arg(long, global = true, default_value_t = 20_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_files: u32,
+
+    /// Most changes (uncommitted work, the newest commits, branches)
+    /// checked against the architecture model in one pass for the ⊘ △ ◇
+    /// badges of the feed and branch rows.
+    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+    pub arch_max_checks: u32,
 }
 
 /// A line of work to open on start, with the diff already showing.
@@ -525,6 +531,12 @@ impl Config {
             max_files: usize::try_from(self.arch_max_files).unwrap_or(usize::MAX),
             depth: usize::from(self.module_depth),
         }
+    }
+
+    /// The architecture badge cap as a `usize`.
+    #[must_use]
+    pub fn arch_max_checks(&self) -> usize {
+        usize::try_from(self.arch_max_checks).unwrap_or(usize::MAX)
     }
 
     /// Search-result cap as a `usize`.

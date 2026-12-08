@@ -5,6 +5,7 @@
 //! interaction logic testable without a terminal or repository.
 
 mod agents;
+mod arch;
 mod ask;
 mod branches;
 mod explain;
@@ -16,6 +17,9 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use agents::{AgentsState, Picker, model_hint, pick_name};
+pub use arch::{
+    ArchItem, ArchQuestion, ArchState, ArchStop, stops as arch_stops, violation_request,
+};
 pub use ask::{AnswerView, Answered, AskDraft, AskState, Pending};
 pub use branches::{
     BranchRemoval, BranchesState, CollisionList, CollisionRow, PullStatus, Refresh, Removal, Row,
@@ -24,8 +28,8 @@ pub use branches::{
 #[cfg(test)]
 pub(crate) use explain::pi_for_tests;
 pub use explain::{
-    ExplainState, ExplainView, Item, Pane, Reload, Status, Stop, concern_at, items, row_pointer,
-    stops, targets,
+    ExplainState, ExplainView, GuardMark, Item, Pane, Reload, Status, Stop, concern_at,
+    guard_marks, items, row_pointer, stops, targets,
 };
 pub use fix::{
     Checkout, ConcernFix, Concerns, Draft, Finished, FixState, Origin, Running, concern_key,
@@ -45,6 +49,9 @@ use crate::search::{self, FileMatch, TextResults};
 use crate::ui::detail::{RenderedDiff, build_diff};
 use crate::watch::Change;
 
+/// Most changes checked for architecture badges in one pass, unless
+/// `--arch-max-checks` says otherwise.
+pub const DEFAULT_ARCH_CHECKS: usize = 40;
 /// Maximum fuzzy file results kept for display.
 pub const FILE_RESULTS: usize = 500;
 /// Columns moved per horizontal scroll step.
@@ -61,11 +68,19 @@ pub enum Tab {
     Hotspots,
     /// Search.
     Search,
+    /// The architecture: components, rules and how the code holds to them.
+    Arch,
 }
 
 impl Tab {
     /// All tabs in display order.
-    pub const ALL: [Self; 4] = [Self::Branches, Self::Feed, Self::Hotspots, Self::Search];
+    pub const ALL: [Self; 5] = [
+        Self::Branches,
+        Self::Feed,
+        Self::Hotspots,
+        Self::Search,
+        Self::Arch,
+    ];
 
     /// Display name.
     #[must_use]
@@ -75,6 +90,7 @@ impl Tab {
             Self::Hotspots => "Hotspots",
             Self::Search => "Search",
             Self::Branches => "Branches",
+            Self::Arch => "Arch",
         }
     }
 
@@ -83,13 +99,15 @@ impl Tab {
             Self::Branches => Self::Feed,
             Self::Feed => Self::Hotspots,
             Self::Hotspots => Self::Search,
-            Self::Search => Self::Branches,
+            Self::Search => Self::Arch,
+            Self::Arch => Self::Branches,
         }
     }
 
     const fn prev(self) -> Self {
         match self {
-            Self::Branches => Self::Search,
+            Self::Branches => Self::Arch,
+            Self::Arch => Self::Search,
             Self::Feed => Self::Branches,
             Self::Hotspots => Self::Feed,
             Self::Search => Self::Hotspots,
@@ -716,6 +734,29 @@ pub enum Msg {
         /// why it failed.
         result: Result<crate::fix::Done, String>,
     },
+    /// The repository was read against its architecture model.
+    ArchLoaded(Result<Box<crate::arch::Analysis>, String>),
+    /// The agent described the architecture: the repository read against
+    /// the model it made, now cached.
+    ArchBootstrapped(Result<Box<crate::arch::Analysis>, String>),
+    /// The model was written to `.vert/arch.toml`: where, or why not.
+    ArchExported(Result<String, String>),
+    /// The agent answered a question about the architecture.
+    ArchAnswered {
+        /// The question.
+        question: String,
+        /// The answer (sanitized), or why there is none.
+        result: Result<String, String>,
+    },
+    /// A change's diff was checked against the architecture model.
+    ChangeChecked {
+        /// The diff (see [`crate::explain::diff_key`]).
+        key: u64,
+        /// The check, or `None` without a model or a readable checkout.
+        guard: Option<Box<crate::arch::guard::Guard>>,
+    },
+    /// Changes were checked for their architecture badges, by entry id.
+    EntriesChecked(Vec<(String, crate::arch::guard::Badge)>),
 }
 
 /// Side effects requested by [`App::update`].
@@ -820,6 +861,26 @@ pub enum Effect {
         /// The feedback and where it points.
         request: crate::fix::Request,
     },
+    /// Read the repository against its architecture model.
+    LoadArch,
+    /// Ask the agent, read-only, to describe the architecture, and cache
+    /// its model.
+    BootstrapArch,
+    /// Write this model to `.vert/arch.toml`.
+    ExportArch(Box<crate::arch::model::ArchModel>),
+    /// Ask the agent a question about the architecture.
+    AskArch(Box<ArchQuestion>),
+    /// Check a change's diff against the architecture model.
+    CheckChange {
+        /// The diff (see [`crate::explain::diff_key`]).
+        key: u64,
+        /// The change, in the checkout it belongs to.
+        entry: Box<Entry>,
+        /// Its diff.
+        files: Vec<FileDiff>,
+    },
+    /// Work out the architecture badges of these changes.
+    CheckEntries(Vec<Entry>),
 }
 
 /// What the once-a-day update check found out about vert itself.
@@ -857,6 +918,8 @@ pub struct App {
     pub ask: AskState,
     /// The agent and model in use, and the picker (`M`).
     pub agents: AgentsState,
+    /// The Arch tab and the architecture badges.
+    pub arch: ArchState,
     /// Stacked views (detail, file); the last one is on screen.
     pub views: Vec<View>,
     /// Whether the help overlay is shown.
@@ -919,6 +982,7 @@ impl App {
             fix: FixState::default(),
             ask: AskState::default(),
             agents: AgentsState::default(),
+            arch: ArchState::new(DEFAULT_ARCH_CHECKS),
             views: Vec::new(),
             help: false,
             watch: WatchStatus::Live,
@@ -962,6 +1026,21 @@ impl App {
         }
     }
 
+    /// Text search results for `generation`; older ones are dropped.
+    fn on_text(&mut self, generation: u64, result: Result<TextResults, String>) {
+        if generation == self.search.generation {
+            self.search.text_running = false;
+            match result {
+                Ok(text) => {
+                    self.search.text = text;
+                    self.search.error = None;
+                }
+                Err(e) => self.search.error = Some(e),
+            }
+            self.search.pos = ListPos::default();
+        }
+    }
+
     /// Applies `msg`, returning the effects to perform.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
@@ -983,17 +1062,7 @@ impl App {
             }
             Msg::Files(files) => self.on_files(files),
             Msg::Text { generation, result } => {
-                if generation == self.search.generation {
-                    self.search.text_running = false;
-                    match result {
-                        Ok(text) => {
-                            self.search.text = text;
-                            self.search.error = None;
-                        }
-                        Err(e) => self.search.error = Some(e),
-                    }
-                    self.search.pos = ListPos::default();
-                }
+                self.on_text(generation, result);
                 Vec::new()
             }
             Msg::Diff {
@@ -1056,7 +1125,16 @@ impl App {
                 self.on_answered(key, result);
                 Vec::new()
             }
-            Msg::Fixed { id, result } => self.on_fixed(id, result),
+            Msg::Fixed { id, result } => {
+                let effects = self.on_fixed(id, result);
+                self.recheck_arch(effects)
+            }
+            msg @ (Msg::ArchLoaded(_)
+            | Msg::ArchBootstrapped(_)
+            | Msg::ArchExported(_)
+            | Msg::ArchAnswered { .. }
+            | Msg::ChangeChecked { .. }
+            | Msg::EntriesChecked(_)) => self.on_arch_msg(msg),
             Msg::Removed { removed, error } => {
                 let effects = self.request_branches();
                 self.notice =
@@ -1095,11 +1173,11 @@ impl App {
             }
             Err(e) => self.feed.error = Some(e),
         }
+        let mut effects = self.request_badges(false);
         if follow_up {
-            vec![Effect::LoadCommits]
-        } else {
-            Vec::new()
+            effects.push(Effect::LoadCommits);
         }
+        effects
     }
 
     fn on_worktree(&mut self, result: Result<Option<Entry>, String>) -> Vec<Effect> {
@@ -1131,6 +1209,7 @@ impl App {
             }
             Err(e) => self.feed.error = Some(e),
         }
+        effects.extend(self.request_badges(true));
         if follow_up {
             effects.push(Effect::LoadWorktree);
         }
@@ -1141,6 +1220,14 @@ impl App {
         let mut effects = Vec::new();
         if changes.contains(&Change::Refs) {
             effects.extend(self.request_commits());
+        }
+        // The model changed, or the code the Arch tab shows did.
+        if changes.contains(&Change::Arch)
+            || (self.tab == Tab::Arch
+                && self.views.is_empty()
+                && changes.contains(&Change::Workdir))
+        {
+            effects.extend(self.request_arch());
         }
         effects.extend(self.request_worktree());
         if self.branches.loaded {
@@ -1418,6 +1505,12 @@ impl App {
         if self.agents.picker.is_some() {
             return self.on_picker_key(&key);
         }
+        if self.arch.confirm_export {
+            return self.on_export_confirm(&key);
+        }
+        if self.views.is_empty() && self.arch.question.is_some() {
+            return self.on_arch_question_key(&key);
+        }
         // Everywhere but where text is typed (search, the name filters).
         let typing = match self.views.last() {
             Some(View::Detail(d)) => d.filter_editing,
@@ -1447,6 +1540,7 @@ impl App {
             KeyCode::Char('3') => self.tab = Tab::Hotspots,
             KeyCode::Char('/') if self.tab == Tab::Branches => self.branches.filter_editing = true,
             KeyCode::Char('4' | '/') => return self.enter_search(),
+            KeyCode::Char('5') => return self.enter_arch(),
             KeyCode::Tab => return self.switch_tab(self.tab.next()),
             KeyCode::BackTab => return self.switch_tab(self.tab.prev()),
             KeyCode::Char('r') => {
@@ -1456,12 +1550,16 @@ impl App {
                     effects.extend(self.request_branches());
                     effects.extend(self.request_pulls());
                 }
+                if self.tab == Tab::Arch {
+                    effects.extend(self.request_arch());
+                }
                 return effects;
             }
             _ => match self.tab {
                 Tab::Feed => return self.on_feed_key(&key),
                 Tab::Hotspots => return self.on_hotspots_key(&key),
                 Tab::Branches => return self.on_branches_key(&key),
+                Tab::Arch => return self.on_arch_key(&key),
                 Tab::Search => {}
             },
         }
@@ -1472,13 +1570,16 @@ impl App {
     /// lines of work, which [`App::new`] can't request before
     /// [`App::set_refresh`] says whether pull requests are wanted.
     pub fn open_tab(&mut self) -> Vec<Effect> {
-        self.switch_tab(self.tab)
+        let mut effects = self.switch_tab(self.tab);
+        effects.extend(self.request_arch());
+        effects
     }
 
     fn switch_tab(&mut self, tab: Tab) -> Vec<Effect> {
         match tab {
             Tab::Search => self.enter_search(),
             Tab::Branches => self.enter_branches(),
+            Tab::Arch => self.enter_arch(),
             Tab::Feed | Tab::Hotspots => {
                 self.tab = tab;
                 Vec::new()

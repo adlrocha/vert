@@ -554,6 +554,8 @@ impl App {
                 self.branches.reselect(selected.as_deref());
                 effects.extend(self.refresh_open_detail());
                 effects.extend(self.reload_files(true));
+                // Branch tips that moved get new badges.
+                effects.extend(self.request_badges(false));
                 if stale {
                     effects.extend(self.request_overlaps());
                 }

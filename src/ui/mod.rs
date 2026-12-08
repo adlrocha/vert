@@ -3,6 +3,7 @@
 
 mod agents;
 mod answer;
+mod arch;
 mod branches;
 pub mod detail;
 mod explain;
@@ -50,7 +51,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             draw_crumbs(frame, tabs, &[app.tab.title(), &v.entry.short, "Explain"]);
             let asking = app.explain.question_asked(v.key);
             let fixes = app.explain.concern_fixes(v.key);
-            explain::draw(frame, body, v, (asking, fixes), app.now, app.tick);
+            let guard = app.arch.guards.get(&v.key).and_then(|g| g.as_deref());
+            explain::draw(frame, body, v, (asking, fixes, guard), app.now, app.tick);
             explain::EXPLAIN_HINTS
         }
         Some(View::Answer(v)) => {
@@ -65,6 +67,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 Tab::Hotspots => hotspots::draw(frame, body, app),
                 Tab::Search => search::draw(frame, body, app),
                 Tab::Branches => branches::draw(frame, body, app),
+                Tab::Arch => arch::draw(frame, body, app),
             }
         }
     };
@@ -91,6 +94,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if let Some(View::Explain(v)) = app.views.last() {
         explain::draw_question(frame, frame.area(), v);
+    }
+    if app.views.is_empty() {
+        arch::draw_overlays(frame, frame.area(), app);
     }
     if app.help {
         draw_help(frame);
@@ -259,7 +265,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Everywhere",
         &[
-            ("1 2 3 4 / tab", "switch tab"),
+            ("1 2 3 4 5 / tab", "switch tab"),
             ("j k ↑ ↓", "move"),
             ("ctrl-d ctrl-u", "half page"),
             ("g G", "top / bottom"),
@@ -365,6 +371,13 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("tab", "files / text"),
             ("ctrl-w ctrl-u", "delete word / all"),
             ("ctrl-e", "edit result"),
+        ],
+    ),
+    (
+        "Arch",
+        &[
+            ("a g r", "ask / agent describes it / rescan"),
+            ("w f", "write .vert/arch.toml / fix"),
         ],
     ),
 ];
@@ -691,6 +704,25 @@ fn highlight(line: Line<'static>, selected: bool, width: usize) -> Line<'static>
         alignment,
         spans,
     }
+}
+
+/// An architecture badge as spans: `⊘` violations in the removed colour,
+/// `△` drift in the warning colour, `◇` API changes in the info colour,
+/// each followed by a space; nothing for an empty badge.
+fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
+    badge
+        .map(crate::arch::guard::Badge::parts)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(mark, n)| {
+            let colour = match mark {
+                '⊘' => theme::REMOVED,
+                '△' => theme::WARN,
+                _ => theme::INFO,
+            };
+            Span::styled(format!("{mark}{n} "), Style::default().fg(colour))
+        })
+        .collect()
 }
 
 /// Left selection marker.
@@ -2433,5 +2465,335 @@ mod render_tests {
         let s = screen(&mut app, 140, 20);
         assert!(s.contains("Uncommitted changes in agent-wt"), "{s}");
         assert!(s.contains("Branches  ›"), "{s}");
+    }
+
+    const ARCH_MODEL: &str = r#"version = 1
+
+[components.app]
+paths = ["src/app.rs"]
+role = "The state machine"
+owns = ["App", "Gone"]
+
+[components.jobs]
+paths = ["src/jobs.rs"]
+role = "Runs the I/O"
+
+[components.lib]
+paths = ["src/lib.rs"]
+
+[[flows]]
+id = "effects"
+steps = ["app", "jobs"]
+summary = "Effects become I/O"
+
+[[boundaries]]
+id = "pure-app"
+from = "app"
+forbid_imports = ["std::fs"]
+reason = "App stays testable"
+
+[[boundaries]]
+id = "jobs-alone"
+from = "app"
+forbid_components = ["jobs"]
+
+[[invariants]]
+id = "one-loop"
+scope = ["app"]
+rule = "One event loop"
+verified_by = ["src/app.rs"]
+
+[[decisions]]
+id = "ansi"
+summary = "Only 16 colours"
+"#;
+
+    /// The Arch tab over a small crate, read against `model` (or none).
+    fn arch_app(model: Option<&str>, app_rs: &str) -> (TestRepo, App) {
+        let t = TestRepo::new();
+        t.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+        t.write("src/lib.rs", "mod app;\nmod jobs;\n");
+        t.write("src/app.rs", app_rs);
+        t.write("src/jobs.rs", "use crate::app::App;\npub fn run() {}\n");
+        if let Some(m) = model {
+            t.write(crate::arch::MODEL_PATH, m);
+        }
+        t.commit_at("init", 1_000);
+        let (mut app, _) = App::new(
+            RepoInfo {
+                name: "demo".to_owned(),
+                branch: Some("main".to_owned()),
+            },
+            1,
+            1000,
+            3_000,
+            false,
+        );
+        app.set_explainer(&Err("no agent".to_owned()));
+        press(&mut app, KeyCode::Char('5'));
+        let settings = crate::arch::Settings {
+            cache: None,
+            max_files: 100,
+            depth: 1,
+        };
+        let a = crate::arch::analyze(t.path(), t.repo.commondir(), &settings).expect("analysis");
+        app.update(Msg::ArchLoaded(Ok(Box::new(a))));
+        (t, app)
+    }
+
+    fn select_arch(app: &mut App, item: crate::app::ArchItem) {
+        let i = app
+            .arch
+            .items()
+            .iter()
+            .position(|it| *it == item)
+            .expect("item");
+        app.arch.pos.selected = i;
+    }
+
+    #[test]
+    fn the_arch_tab_renders_while_reading_and_when_it_fails() {
+        let (mut app, _) = App::new(
+            RepoInfo {
+                name: "x".to_owned(),
+                branch: None,
+            },
+            1,
+            100,
+            0,
+            false,
+        );
+        press(&mut app, KeyCode::Char('5'));
+        for (w, h) in SIZES {
+            screen(&mut app, w, h);
+        }
+        assert!(screen(&mut app, 100, 20).contains("Reading the code"));
+        app.update(Msg::ArchLoaded(Err("bad toml at line 3".to_owned())));
+        let s = screen(&mut app, 100, 20);
+        assert!(s.contains("Couldn't read the architecture"), "{s}");
+        assert!(s.contains("bad toml at line 3"), "{s}");
+        assert!(s.contains("5 Arch"), "tab bar: {s}");
+    }
+
+    #[test]
+    fn the_arch_tab_renders_a_scan_without_a_model() {
+        let (_t, mut app) = arch_app(None, "pub struct App;\n");
+        for (w, h) in SIZES {
+            screen(&mut app, w, h);
+        }
+        let s = screen(&mut app, 160, 30);
+        for needle in [
+            "inferred from the files",
+            "g asks the agent to describe it",
+            "✓ no boundary violations",
+            "◆ System map",
+            "Components and what they depend on",
+            "w writes the model",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn the_arch_tab_renders_a_clean_model() {
+        let (_t, mut app) = arch_app(Some(ARCH_MODEL), "pub struct App;\npub struct Gone;\n");
+        let s = screen(&mut app, 160, 30);
+        for needle in [
+            "3 components",
+            "from .vert/arch.toml",
+            "✓ no boundary violations",
+            "✓ pure-app",
+            "▣ app",
+            "→ effects",
+            "≡ Decisions 1",
+            "jobs",
+            "1 import",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        assert!(!s.contains("△ Drift"), "{s}");
+        select_arch(&mut app, crate::app::ArchItem::Flow(0));
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("Effects become I/O"), "{s}");
+        select_arch(&mut app, crate::app::ArchItem::Invariants);
+        let s = screen(&mut app, 160, 30);
+        assert!(
+            s.contains("One event loop") && s.contains("checked by src/app.rs"),
+            "{s}"
+        );
+        select_arch(&mut app, crate::app::ArchItem::Decisions);
+        assert!(screen(&mut app, 160, 30).contains("Only 16 colours"));
+        select_arch(&mut app, crate::app::ArchItem::Boundary(0));
+        assert!(screen(&mut app, 160, 30).contains("The code keeps to it"));
+    }
+
+    #[test]
+    fn the_arch_tab_renders_violations_and_drift() {
+        let (_t, mut app) = arch_app(
+            Some(ARCH_MODEL),
+            "use std::fs;\nuse crate::jobs;\npub struct App;\n",
+        );
+        for (w, h) in SIZES {
+            screen(&mut app, w, h);
+        }
+        let s = screen(&mut app, 160, 30);
+        for needle in [
+            "⊘ 2 violations",
+            "△ ",
+            "⊘ pure-app 1",
+            "⊘ jobs-alone 1",
+            "△ Drift",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        select_arch(&mut app, crate::app::ArchItem::Boundary(0));
+        press(&mut app, KeyCode::Char('l'));
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("app must not use std::fs"), "{s}");
+        assert!(s.contains("src/app.rs:1"), "{s}");
+        assert!(s.contains("f asks the agent to fix"), "{s}");
+        select_arch(&mut app, crate::app::ArchItem::Component(0));
+        let s = screen(&mut app, 160, 40);
+        for needle in [
+            "The state machine",
+            "✓ App",
+            "Gone (no file exports it)",
+            "Depends on",
+            "Used by",
+            "Files 1",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        select_arch(&mut app, crate::app::ArchItem::Drift);
+        let s = screen(&mut app, 160, 30);
+        assert!(
+            s.contains("the model no longer says what the code does"),
+            "{s}"
+        );
+        // The question prompt and the confirmation draw over the tab.
+        app.arch.question = Some("why?".to_owned());
+        let s = screen(&mut app, 120, 30);
+        assert!(s.contains("Ask the agent about the architecture"), "{s}");
+        app.arch.question = None;
+        app.arch.confirm_export = true;
+        let s = screen(&mut app, 120, 30);
+        assert!(s.contains("Replace .vert/arch.toml"), "{s}");
+        screen(&mut app, 20, 6);
+        app.arch
+            .answers
+            .push(("Why two?".to_owned(), "Because.\n\nReally.".to_owned()));
+        app.arch.confirm_export = false;
+        select_arch(&mut app, crate::app::ArchItem::Question(0));
+        let s = screen(&mut app, 120, 30);
+        assert!(s.contains("Because.") && s.contains("Q1 Why two?"), "{s}");
+    }
+
+    #[test]
+    fn feed_rows_carry_architecture_badges() {
+        let (_t, mut app) = real_app();
+        let id = app.feed.commits[0].id.clone();
+        app.arch.badges.insert(
+            id,
+            crate::arch::guard::Badge {
+                violations: 2,
+                drift: 1,
+                api: 3,
+            },
+        );
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("⊘2 △1 ◇3"), "{s}");
+    }
+
+    #[test]
+    fn explanations_render_guardrails_and_behaviours() {
+        use crate::arch::check::{CheckReport, Violation, ViolationKind};
+        use crate::explain::{Answer, Explanation};
+
+        let (_t, mut app, files, key) = explaining();
+        let guard = crate::arch::guard::Guard {
+            report: CheckReport {
+                violations: vec![Violation {
+                    path: "src/main.rs".to_owned(),
+                    line: 1,
+                    rule: "pure-app".to_owned(),
+                    kind: ViolationKind::ForbiddenImport,
+                    import: "std::fs".to_owned(),
+                    from: "main".to_owned(),
+                    target: None,
+                    reason: "stay pure".to_owned(),
+                }],
+                ..CheckReport::default()
+            },
+            ..crate::arch::guard::Guard::default()
+        };
+        // While the agent works, vert's own check shows at once.
+        app.update(Msg::ChangeChecked {
+            key,
+            guard: Some(Box::new(guard.clone())),
+        });
+        let s = screen(&mut app, 140, 30);
+        assert!(s.contains("Shape and guardrails, checked by vert"), "{s}");
+        assert!(s.contains("src/main.rs:1 pure-app"), "{s}");
+        assert!(s.contains("⊘1"), "{s}");
+        let answer = r#"{
+          "intent": "Say hello.",
+          "arch_impact": "No new coupling.",
+          "behaviors": [
+            {"title": "Greets louder", "kind": "ui", "before": "hi", "after": "hello",
+             "refs": [{"file": "src/main.rs", "hunk": 1}], "verified_by_tests": []}
+          ],
+          "invariant_checks": [
+            {"id": "one-loop", "rule": "One loop", "status": "tension", "detail": "a second loop", "refs": []},
+            {"id": "pure", "rule": "Pure", "status": "holds", "detail": "", "refs": []}
+          ],
+          "steps": [],
+          "concerns": []
+        }"#;
+        let mut explanation = Explanation::validate(answer, &files).expect("valid");
+        explanation.ground(Some(guard));
+        app.update(Msg::Explained {
+            key,
+            result: Ok(Answer {
+                explanation,
+                cached: false,
+                agent: None,
+            }),
+        });
+        for (w, h) in SIZES {
+            screen(&mut app, w, h);
+        }
+        let s = screen(&mut app, 140, 30);
+        for needle in [
+            "⊘ Guardrails 1",
+            "◇ Behaviours 1",
+            "Shape",
+            "No new coupling.",
+            "1 behaviour",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        press(&mut app, KeyCode::Char('j'));
+        let s = screen(&mut app, 140, 30);
+        for needle in [
+            "[ ] ⊘ src/main.rs:1 pure-app",
+            "[ ] △ one-loop: a second loop",
+            "✓ pure",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen(&mut app, 140, 30).contains("[x] ⊘ src/main.rs:1"));
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('j'));
+        let s = screen(&mut app, 140, 30);
+        for needle in [
+            "Greets louder",
+            "before hi",
+            "after  hello",
+            "no test checks it",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
     }
 }

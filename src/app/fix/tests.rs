@@ -813,6 +813,7 @@ fn explaining(concerns: Vec<Note>) -> App {
         unexplained: Vec::new(),
         dropped: 0,
         questions: Vec::new(),
+        ..Explanation::default()
     };
     app.views.push(View::Explain(Box::new(ExplainView {
         key: 1,
@@ -969,7 +970,7 @@ fn concerns_are_marked_with_space() {
     assert_eq!(view(&app).marked, [wanted].into());
     assert_eq!(
         app.notice.as_deref(),
-        Some("Marking is for concerns: select one first")
+        Some("Marking is for concerns and guardrails: select one first")
     );
 }
 
@@ -1330,4 +1331,127 @@ fn explanations_and_questions_run_where_a_line_of_work_is_checked_out() {
         [Effect::Explain { entry, .. }] => assert_eq!(entry.root, None),
         other => panic!("expected an explanation, got {other:?}"),
     }
+}
+
+/// An explanation with one boundary violation and two invariant checks,
+/// one strained: Overview, Guardrails, the step, Concerns.
+fn guarded() -> App {
+    use crate::arch::check::{CheckReport, Violation, ViolationKind};
+    use crate::explain::{InvariantCheck, InvariantStatus};
+    let mut app = explaining(vec![Note {
+        text: "Unbounded".to_owned(),
+        refs: vec![r("src/a.rs", Some(1))],
+    }]);
+    let Some(View::Explain(v)) = app.views.last_mut() else {
+        panic!("explaining");
+    };
+    let Status::Ready(e, _) = &mut v.status else {
+        panic!("ready");
+    };
+    e.guard = Some(Box::new(crate::arch::guard::Guard {
+        report: CheckReport {
+            violations: vec![Violation {
+                path: "src/a.rs".to_owned(),
+                line: 2,
+                rule: "pure".to_owned(),
+                kind: ViolationKind::ForbiddenImport,
+                import: "std::fs".to_owned(),
+                from: "app".to_owned(),
+                target: None,
+                reason: "stay testable".to_owned(),
+            }],
+            ..CheckReport::default()
+        },
+        ..crate::arch::guard::Guard::default()
+    }));
+    let check = |id: &str, status| InvariantCheck {
+        id: id.to_owned(),
+        rule: "One loop.".to_owned(),
+        status,
+        detail: "a second loop.".to_owned(),
+        refs: vec![r("src/a.rs", Some(1))],
+    };
+    e.invariant_checks = vec![
+        check("held", InvariantStatus::Holds),
+        check("strained", InvariantStatus::Tension),
+    ];
+    app
+}
+
+#[test]
+fn guardrails_are_marked_and_fixed_like_concerns() {
+    let mut app = guarded();
+    assert_eq!(
+        view(&app).items(),
+        [
+            crate::app::Item::Overview,
+            crate::app::Item::Guardrails,
+            crate::app::Item::Step(0),
+            crate::app::Item::Concerns
+        ]
+    );
+    // Stops: the violation, then the strained invariant.
+    select(&mut app, 1, 0);
+    press(&mut app, KeyCode::Char('f'));
+    let request = &draft(&app).request;
+    assert_eq!(request.place.as_deref(), Some("src/a.rs:2"));
+    assert!(
+        request
+            .feedback
+            .starts_with("src/a.rs:2: This breaks the architecture rule `pure`"),
+        "{}",
+        request.feedback
+    );
+    app.fix.draft = None;
+
+    select(&mut app, 1, 1);
+    press(&mut app, KeyCode::Char(' '));
+    select(&mut app, 1, 0);
+    press(&mut app, KeyCode::Char(' '));
+    select(&mut app, 3, 0);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(view(&app).marked.len(), 3);
+    press(&mut app, KeyCode::Char('f'));
+    let feedback = &draft(&app).request.feedback;
+    assert!(feedback.contains("Unbounded"), "{feedback}");
+    assert!(feedback.contains("rule `pure`"), "{feedback}");
+    assert!(
+        feedback.contains("The change strains the invariant `strained`: One loop (a second loop). Make it hold again."),
+        "{feedback}"
+    );
+    app.fix.draft = None;
+
+    // Guardrails alone make one request too.
+    select(&mut app, 3, 0);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('f'));
+    let feedback = &draft(&app).request.feedback;
+    assert!(
+        !feedback.contains("Unbounded") && feedback.contains("`strained`"),
+        "{feedback}"
+    );
+    app.fix.draft = None;
+
+    // ⏎ on a violation opens its file.
+    select(&mut app, 1, 0);
+    app.update(crate::app::Msg::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    assert!(
+        !matches!(app.views.last(), Some(View::Explain(_))),
+        "jumped to the code"
+    );
+}
+
+#[test]
+fn guard_marks_list_violations_then_strained_invariants() {
+    let app = guarded();
+    let marks = crate::app::guard_marks(view(&app).explanation().expect("ready"));
+    let keys: Vec<&str> = marks.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(keys, ["rule:pure@src/a.rs:2:std::fs", "invariant:strained"]);
+    assert_eq!(
+        (marks[1].path.as_deref(), marks[1].line),
+        (Some("src/a.rs"), None)
+    );
 }
