@@ -190,7 +190,7 @@ and looks for one in this order:
 If no token is found, the Branches tab says so and shows everything else.
 vert only reads from GitHub: it lists open pull requests with their check
 status, and fetches a pull request's diff when you open it. It never fetches
-or pushes; the only write to your repository is committing a fix's edits
+or pushes; the only writes to your repository are committing a fix's edits and, when you run `vert arch init`, writing `.vert/arch.toml`
 (see [Fixes](#fixes)), which `--no-fix-commit` turns off. Besides your repository, vert sends one
 unauthenticated request a day to `api.github.com` for its own latest commit —
 no account, token or repository data involved — which is what powers the

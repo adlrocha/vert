@@ -222,7 +222,8 @@ pub struct CheckArgs {
     #[arg(long)]
     pub json: bool,
     /// Fail on drift too: undeclared dependencies, unmapped files, missing
-    /// owned items.
+    /// owned items (with `--diff`/`--working`, only dependencies and
+    /// unmapped or ambiguous files are checked).
     #[arg(long)]
     pub strict: bool,
     /// Check against the model vert cached for this repository instead of
@@ -237,6 +238,8 @@ pub enum ArchCommand {
     /// Write `.vert/arch.toml`: components inferred from the files, refined
     /// by one run of the coding agent (read-only; a `--explain-cmd` runs
     /// unconfined) into roles, flows, boundaries, invariants and decisions.
+    /// `--explain-agent`, `--explain-model`, `--explain-timeout-secs` and
+    /// `--explain-max-diff-kb` pick and budget that run.
     Init {
         /// Any path inside the git repository.
         path: Option<PathBuf>,
