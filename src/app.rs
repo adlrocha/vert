@@ -214,6 +214,7 @@ impl ListPos {
 /// load is in flight, further requests collapse into a single follow-up.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Loader {
+    /// Whether a load is under way.
     in_flight: bool,
     pending: bool,
 }

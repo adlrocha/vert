@@ -181,7 +181,7 @@ Press `?` inside vert for all keys. The essentials:
 | File      | `j` `k` move the cursor · `n` `N` changes · `←` `→` sideways · `e` edit at the cursor · `v` select from the cursor, `v` again ends (`esc` clears) · `a` ask · `A` answers again · `f` fix (`a` `A` `f` when opened from a diff) |
 | Answers   | `j` `k` move between code pointers · `⏎` go to the code · `J` `K` scroll · `a` ask more · `esc` back |
 | Explain   | `tab` switch pane · `j` `k` move · `⏎` go to the code · `J` `K` scroll · `a` ask a question · `r` explain again · `space` mark a concern or guardrail · `f` fix the marked ones (else the selected one) · `c` last fix |
-| Arch      | `h` `l` (or `←` `→`) outline/detail · `j` `k` move · `⏎` open the file · `J` `K` scroll · `a` ask about the architecture · `g` have the agent describe it · `r` read the code again · `w` write `.vert/arch.toml` · `f` fix the selected violation |
+| Arch      | `h` `l` (or `←` `→`) outline/detail · `j` `k` move · `⏎` open the file · `J` `K` scroll · `a` ask about the architecture · `g` have the agent describe it (without a committed model) · `r` read the code again · `w` write `.vert/arch.toml` · `f` fix the selected violation |
 | Fix, Ask  | type the feedback or question · `⏎` send · `esc` cancel · `ctrl-w`/`ctrl-u` delete |
 | Agent     | `←` `→` choose the agent · type the model · `⏎` use · `esc` cancel |
 | Search    | type to search · `tab` files/text · `ctrl-w`/`ctrl-u` delete · `ctrl-e` edit |
@@ -267,7 +267,8 @@ model, if one is set, in `VERT_EXPLAIN_MODEL`.
   components, drift, public items added, removed or changed), then the
   agent's judgement of the change against each invariant (✓ holds,
   △ tension, ⊘ violated). vert's findings come from the code, not the
-  agent, and are shown as soon as you press `x`, before the agent answers;
+  agent, and with a model (`.vert/arch.toml` or a cached one) they are
+  shown while the agent is still working;
 - behaviours: what the program does differently, before and after, with
   the tests the agent says check it, or *no test checks it*;
 - the steps, in the order to read them;
@@ -646,9 +647,9 @@ With `--cache` it keeps the model in vert's cache (`$XDG_CACHE_HOME/vert/arch`,
 readable only by you) instead, so nothing in the repository changes, and
 `vert check --cached` reads it.
 
-**Badges.** With a model, vert checks uncommitted work, the newest commits
-and branches against it (up to `--arch-max-checks` changes, default 40, in
-one pass) and marks their rows: `⊘` boundaries broken, `△` drift, `◇`
+**Badges.** With a model, vert checks uncommitted work, every branch and
+the newest `--arch-max-checks` commits (default 40; older history is never
+checked) against it, that many changes per pass, and marks their rows: `⊘` boundaries broken, `△` drift, `◇`
 public items changed. Checks are local and run with `--no-network` too.
 
 **`vert arch status`** lists the components with their file counts, the
@@ -669,7 +670,7 @@ languages it read. The outline lists:
 - **Boundaries**, each ✓ or ⊘ with its violations, and the **invariants**.
 - **Components:** role, owned items (△ when no file exports one), what each
   depends on and is used by, the lines of work touching it (`●`), commits
-  in the last week, and its files.
+  in the Hotspots tab's window, and its files.
 - **Flows**, drawn step by step, and **decisions**.
 - **Drift**, when there is any.
 
@@ -682,7 +683,9 @@ Once the fix is done, the architecture is read again.
 at once, offline. When a coding agent is set up, vert asks it once,
 read-only, to describe the architecture (as `vert arch init --cache`
 does) and keeps the model in `$XDG_CACHE_HOME/vert/arch`, so later runs
-read it from there and don't ask again. `g` asks again. `w` writes the
+read it from there and don't ask again. `g` asks again (with a committed
+`.vert/arch.toml` there is nothing to describe, and `g` goes to the top as
+elsewhere). `w` writes the
 model on screen to `.vert/arch.toml` (asking first when that file exists),
 for you to edit and commit; vert never commits it.
 
@@ -725,7 +728,7 @@ architecture again while the tab is open.
 | `--explain-timeout-secs` / `VERT_EXPLAIN_TIMEOUT_SECS` | 600 | How long an agent may take to explain or fix |
 | `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers |
 | `--arch-max-files`       | 20000   | Most files an architecture check of the whole repository reads |
-| `--arch-max-checks`      | 40      | Most changes checked against the architecture in one pass for the feed and branch badges |
+| `--arch-max-checks`      | 40      | Newest commits that get architecture badges, and most changes checked in one pass |
 
 ## Development
 

@@ -115,9 +115,24 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
     ARCH_HINTS
 }
 
+/// A model that no longer reads, while the last good read stays on screen.
+fn draw_error(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if let (Some(why), Some(_)) = (&app.arch.error, &app.arch.analysis) {
+        let text = format!(" ⊘ can't read the model now, showing the last read: {why}");
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&text, usize::from(area.width)),
+                Style::default().fg(theme::REMOVED),
+            )),
+            area,
+        );
+    }
+}
+
 fn draw_summary(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let [l1, l2, _] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
+    let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
     let room = usize::from(area.width).saturating_sub(2);
+    draw_error(frame, l3, app);
     let Some(a) = app.arch.analysis.as_deref() else {
         frame.render_widget(
             Line::from(vec![
@@ -580,7 +595,11 @@ fn component(out: &mut Detail, app: &App, a: &Analysis, name: &str) {
     let recent = app.component_activity(name);
     if recent > 0 {
         out.text(
-            &format!("{} in the last week", plural(recent, "commit")),
+            &format!(
+                "{} in the last {} (w on Hotspots changes it)",
+                plural(recent, "commit"),
+                app.hotspots.window.label()
+            ),
             theme::muted(),
         );
     }

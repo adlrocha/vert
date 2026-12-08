@@ -115,6 +115,7 @@ mod tests {
                 to: "ui".to_owned(),
                 count: 2,
                 samples: Vec::new(),
+                first: None,
             }],
             ..CheckReport::default()
         };

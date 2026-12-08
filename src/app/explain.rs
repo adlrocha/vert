@@ -129,6 +129,8 @@ pub struct GuardMark {
     pub path: Option<String>,
     /// The line, if known.
     pub line: Option<usize>,
+    /// The hunk (0-based, of `path`) it points at, if it names one.
+    pub hunk: Option<usize>,
     /// What a fix of it asks the agent.
     pub request: String,
 }
@@ -146,6 +148,7 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
             key: format!("rule:{}@{}:{}:{}", v.rule, v.path, v.line, v.import),
             path: Some(v.path.clone()),
             line: Some(v.line),
+            hunk: None,
             request: format!(
                 "{}:{}: {}",
                 v.path,
@@ -161,8 +164,14 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
             key: format!("invariant:{}", c.id),
             path: c.refs.first().map(|r| r.path.clone()),
             line: None,
+            hunk: c.refs.first().and_then(|r| r.hunk),
             request: format!(
-                "The change strains the invariant `{}`: {} ({}). Make it hold again.",
+                "The change {} the invariant `{}`: {} ({}). Make it hold again.",
+                if c.status == crate::explain::InvariantStatus::Violated {
+                    "breaks"
+                } else {
+                    "strains"
+                },
                 c.id,
                 c.rule.trim_end_matches('.'),
                 c.detail.trim_end_matches('.')
@@ -563,6 +572,7 @@ impl App {
             .as_ref()
             .is_some_and(|a| a.source != crate::arch::Source::Scan);
         if modelled && (fresh || !self.arch.guards.contains_key(&key)) {
+            self.arch.pending_checks.insert(key);
             effects.push(Effect::CheckChange {
                 key,
                 entry,
@@ -657,9 +667,13 @@ impl App {
                 let place = stop.and_then(|s| s.pointer).cloned().or_else(|| {
                     let i = stop?.guard?;
                     let mark = guard_marks(v.explanation()?).into_iter().nth(i)?;
+                    let path = mark.path?;
+                    let hunk = mark
+                        .hunk
+                        .or_else(|| crate::explain::hunk_at(&v.files, &path, mark.line?, false));
                     Some(Ref {
-                        path: mark.path?,
-                        hunk: None,
+                        path,
+                        hunk,
                         label: String::new(),
                     })
                 });
@@ -1354,6 +1368,48 @@ mod tests {
         // Only a diff can be explained.
         a.views.clear();
         assert_eq!(press(&mut a, KeyCode::Char('x')), []);
+    }
+
+    #[test]
+    fn vert_checks_the_change_against_a_model_while_the_agent_works() {
+        let modelled = || {
+            Box::new(crate::arch::Analysis {
+                model: crate::arch::model::ArchModel::default(),
+                source: crate::arch::Source::Committed,
+                report: crate::arch::check::CheckReport::default(),
+                files: Vec::new(),
+            })
+        };
+        // The model came first: both go out together.
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        a.update(Msg::ArchLoaded(Ok(modelled())));
+        let effects = press(&mut a, KeyCode::Char('x'));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Explain { .. }, Effect::CheckChange { .. }]
+            ),
+            "{effects:?}"
+        );
+        // The model came after `x`: the open explanation is checked then.
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        let key = asked(&press(&mut a, KeyCode::Char('x')), false);
+        let effects = a.update(Msg::ArchLoaded(Ok(modelled())));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        // Once only.
+        let effects = a.update(Msg::ArchLoaded(Ok(modelled())));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { .. }))
+        );
     }
 
     #[test]

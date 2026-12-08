@@ -171,9 +171,9 @@ pub struct Config {
     #[arg(long, global = true, default_value_t = 20_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_files: u32,
 
-    /// Most changes (uncommitted work, the newest commits, branches)
-    /// checked against the architecture model in one pass for the ⊘ △ ◇
-    /// badges of the feed and branch rows.
+    /// How many of the newest commits get ⊘ △ ◇ architecture badges, and
+    /// the most changes (uncommitted work, branches, those commits)
+    /// checked against the model in one pass.
     #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_checks: u32,
 }

@@ -100,7 +100,7 @@ pub fn check(
     let checker = Checker::new(model).map_err(|e| e.to_string())?;
     let repo = ast::Repo::new(root);
     let (report, delta) = checker.check_change(&repo, files, sides);
-    let new_edges = new_edges(&checker, &repo, &delta);
+    let new_edges = new_edges(&checker, &repo, &delta, (files, sides));
     Ok(Guard {
         report,
         delta,
@@ -110,8 +110,14 @@ pub fn check(
 }
 
 /// The edges between components that `delta`'s added imports make and
-/// its removed ones didn't: new dependencies, outside test code.
-fn new_edges(checker: &Checker<'_>, repo: &ast::Repo, delta: &StructuralDelta) -> Vec<EdgeFact> {
+/// the touched files didn't have before the change (anywhere in them, not
+/// only in the lines it removed): new dependencies, outside test code.
+fn new_edges(
+    checker: &Checker<'_>,
+    repo: &ast::Repo,
+    delta: &StructuralDelta,
+    (files, sides): (&[FileDiff], &dyn Sides),
+) -> Vec<EdgeFact> {
     let matcher = checker.matcher();
     let edge = |path: &str, import: &ast::Import| {
         if import.in_test || matcher.is_test(path) {
@@ -121,11 +127,21 @@ fn new_edges(checker: &Checker<'_>, repo: &ast::Repo, delta: &StructuralDelta) -
         let to = checker.target_component(repo, import.resolved.as_deref()?)?;
         (from != to).then_some((from, to))
     };
-    let before: BTreeSet<(String, String)> = delta
+    let mut before: BTreeSet<(String, String)> = delta
         .removed_imports
         .iter()
         .filter_map(|(p, i)| edge(p, i))
         .collect();
+    if sides.knows_old() {
+        for f in files {
+            let old = f.stat.old_path.as_deref().unwrap_or(&f.stat.path);
+            let Some(text) = ast::Language::of(old).and(sides.before(old)) else {
+                continue;
+            };
+            let facts = repo.facts(old, &text);
+            before.extend(facts.imports.iter().filter_map(|i| edge(old, i)));
+        }
+    }
     let mut edges: BTreeMap<(String, String), EdgeFact> = BTreeMap::new();
     for (path, import) in &delta.added_imports {
         let Some(pair) = edge(path, import).filter(|e| !before.contains(e)) else {
@@ -136,6 +152,7 @@ fn new_edges(checker: &Checker<'_>, repo: &ast::Repo, delta: &StructuralDelta) -
             to: pair.1,
             count: 0,
             samples: Vec::new(),
+            first: Some((path.clone(), import.line)),
         });
         fact.count += 1;
         if fact.samples.len() < SAMPLES {
@@ -450,10 +467,11 @@ mod tests {
         t.write("src/ui.rs", "pub fn draw() {}\n");
         t.write("src/jobs.rs", "pub fn run() {}\n");
         let before = "use crate::ui::draw;\npub fn update() {}\n";
-        let after = "use crate::ui::draw;\nuse crate::jobs::run;\nuse std::fs;\npub fn update(x: u8) {}\npub fn view() {}\n";
+        // `app -> ui` was there before: a second import of ui isn't new.
+        let after = "use crate::ui::draw;\nuse crate::jobs::run;\nuse std::fs;\nuse crate::ui::draw as twice;\npub fn update(x: u8) {}\npub fn view() {}\n";
         t.write("src/app.rs", after);
         let diff = format!(
-            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,5 @@\n {}\n+use crate::jobs::run;\n+use std::fs;\n-pub fn update() {{}}\n+pub fn update(x: u8) {{}}\n+pub fn view() {{}}\n",
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,6 @@\n {}\n+use crate::jobs::run;\n+use std::fs;\n+use crate::ui::draw as twice;\n-pub fn update() {{}}\n+pub fn update(x: u8) {{}}\n+pub fn view() {{}}\n",
             "use crate::ui::draw;"
         );
         let files = crate::git::diff::parse(&diff).expect("diff");

@@ -470,7 +470,12 @@ impl App {
                 .cloned();
             let line = mark.line.and_then(|l| u32::try_from(l).ok());
             let concerns = Some((v.key, vec![mark.key.clone()]));
-            self.draft_fix(&entry, (file.as_ref(), None, line), mark.request, concerns);
+            self.draft_fix(
+                &entry,
+                (file.as_ref(), mark.hunk, line),
+                mark.request,
+                concerns,
+            );
             return Vec::new();
         }
         let target = stop.and_then(|s| s.pointer).cloned();

@@ -516,26 +516,32 @@ fn analyze(ctx: &Context) -> Result<crate::arch::Analysis, String> {
 /// Asks the agent once, read-only, to describe the architecture, keeps
 /// its model in the cache, and reads the repository against it.
 fn bootstrap(ctx: &Context) -> Result<crate::arch::Analysis, String> {
-    use crate::arch::{bootstrap, cache, check};
+    use crate::arch::{bootstrap, cache};
     let explainer = ctx
         .explain
         .as_ref()
         .ok_or_else(|| "no agent is set up to describe the architecture".to_owned())?;
-    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
-    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
-    let facts = crate::ast::Repo::new(&root);
-    let (paths, _) = check::list_files(&root, ctx.arch.max_files);
-    let files = check::scan(&facts, &paths);
-    let skeleton = bootstrap::skeleton(&files, ctx.arch.depth);
-    if skeleton.components.is_empty() {
-        return Err("found no Rust, TypeScript or Go files to describe".to_owned());
-    }
-    let model = bootstrap::refine(explainer, &facts, &skeleton, &files, &ctx.agents)?;
+    // Checked first: without a cache the agent's work would be lost.
     let store = ctx
         .arch
         .cache
         .as_ref()
         .ok_or_else(|| "vert has no cache directory to keep the model in".to_owned())?;
+    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    let facts = crate::ast::Repo::new(&root);
+    let files = crate::arch::read_repo(
+        &facts,
+        &root,
+        &crate::arch::default_ignores()?,
+        ctx.arch.max_files,
+    )
+    .files;
+    let skeleton = bootstrap::skeleton(&files, ctx.arch.depth);
+    if skeleton.components.is_empty() {
+        return Err("found no Rust, TypeScript or Go files to describe".to_owned());
+    }
+    let model = bootstrap::refine(explainer, &facts, &skeleton, &files, &ctx.agents)?;
     store
         .put(&cache::fingerprint(repo.commondir()), &model.to_toml())
         .map_err(|e| format!("can't keep the model: {e}"))?;
@@ -1494,7 +1500,8 @@ mod tests {
         .expect("write");
         c.explain = Some(Explainer {
             agent: crate::explain::agent::Agent::Custom(format!(
-                "cat > /dev/null; cat {}",
+                "touch {}; cat > /dev/null; cat {}",
+                dir.path().join("ran").display(),
                 script.display()
             )),
             model: None,
@@ -1509,11 +1516,14 @@ mod tests {
             panic!("answered")
         };
         assert!(answer.contains("core"), "{answer}");
-        // Without a cache there is nowhere to keep a described model.
+        // Without a cache there is nowhere to keep a described model, so
+        // the agent isn't even asked.
+        std::fs::remove_file(dir.path().join("ran")).expect("the question ran it");
         let Some(Msg::ArchBootstrapped(Err(e))) = run(Effect::BootstrapArch, &c) else {
             panic!("no cache")
         };
         assert!(e.contains("cache"), "{e}");
+        assert!(!dir.path().join("ran").exists(), "no agent run");
         c.arch.cache = Some(crate::arch::cache::ArchCache::new(dir.path().join("cache")));
         // A committed model wins over the cache, so read one without it.
         std::fs::remove_file(t.path().join(crate::arch::MODEL_PATH)).expect("rm");
@@ -1528,6 +1538,7 @@ mod tests {
         empty.commit("init");
         let mut e = ctx(&empty);
         e.explain = c.explain.clone();
+        e.arch.cache = c.arch.cache.clone();
         let Some(Msg::ArchBootstrapped(Err(why))) = run(Effect::BootstrapArch, &e) else {
             panic!("nothing")
         };

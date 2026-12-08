@@ -627,10 +627,11 @@ impl Explanation {
             .chain(self.invariant_checks.iter().flat_map(|c| &c.refs))
     }
 
-    /// Attaches `guard`, the deterministic check of the change, and lists
-    /// what it found that the answer never points at: public items changed
-    /// in a file no claim names, and new dependencies between components
-    /// made in files no claim names.
+    /// Attaches `guard`, the deterministic check of the change whose diff
+    /// is `files`, and lists what it found that the answer never points
+    /// at: public items changed, and new dependencies between components,
+    /// in a hunk no claim names (a claim naming a whole file covers all of
+    /// it).
     ///
     /// ```
     /// use vert::arch::guard::Guard;
@@ -639,44 +640,72 @@ impl Explanation {
     /// let mut guard = Guard::default();
     /// let symbol = Symbol { kind: SymbolKind::Function, name: "f".into(), signature: "fn f()".into(), line: 1 };
     /// guard.delta.added_symbols.push(("src/a.rs".into(), symbol));
-    /// e.ground(Some(guard));
+    /// e.ground(Some(guard), &[]);
     /// assert_eq!(e.unaccounted_symbols.len(), 1);
     /// assert!(e.guard.is_some());
     /// ```
-    pub fn ground(&mut self, guard: Option<Guard>) {
+    pub fn ground(&mut self, guard: Option<Guard>, files: &[FileDiff]) {
         let Some(guard) = guard else {
             self.guard = None;
             self.unaccounted_symbols.clear();
             self.unaccounted_edges.clear();
             return;
         };
-        let named: BTreeSet<String> = self.pointers().map(|r| r.path.clone()).collect();
+        let named: BTreeSet<(String, Option<usize>)> =
+            self.pointers().map(|r| (r.path.clone(), r.hunk)).collect();
+        // Whether a claim names `path` whole, or the hunk holding `line`
+        // (of the old file when `old`).
+        let covered = |path: &str, line: usize, old: bool| {
+            named.contains(&(path.to_owned(), None))
+                || hunk_at(files, path, line, old)
+                    .is_some_and(|h| named.contains(&(path.to_owned(), Some(h))))
+        };
         let d = &guard.delta;
         self.unaccounted_symbols = d
             .added_symbols
             .iter()
-            .chain(&d.removed_symbols)
-            .cloned()
-            .chain(
-                d.changed_symbols
-                    .iter()
-                    .map(|(p, _, new)| (p.clone(), new.clone())),
-            )
-            .filter(|(path, _)| !named.contains(path))
+            .map(|(p, s)| (p, s, false))
+            .chain(d.removed_symbols.iter().map(|(p, s)| (p, s, true)))
+            .chain(d.changed_symbols.iter().map(|(p, _, new)| (p, new, false)))
+            .filter(|(path, s, old)| !covered(path, s.line, *old))
+            .map(|(p, s, _)| (p.clone(), s.clone()))
             .collect();
         self.unaccounted_edges = guard
             .new_edges
             .iter()
             .filter(|e| {
                 !e.samples.iter().any(|s| {
-                    let path = s.rsplit_once(':').map_or(s.as_str(), |(p, _)| p);
-                    named.contains(path)
+                    s.rsplit_once(':').is_some_and(|(path, line)| {
+                        line.parse().is_ok_and(|line| covered(path, line, false))
+                    })
                 })
             })
             .cloned()
             .collect();
         self.guard = Some(Box::new(guard));
     }
+}
+
+/// The index of the hunk of `path` in `files` that holds `line` of the
+/// new file (of the old one when `old`), if any does.
+///
+/// ```
+/// let files = vert::git::diff::parse(
+///     "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n x\n+y\n@@ -9 +10 @@\n-z\n+w\n",
+/// ).expect("diff");
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 2, false), Some(0));
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 9, true), Some(1));
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 5, false), None);
+/// ```
+#[must_use]
+pub fn hunk_at(files: &[FileDiff], path: &str, line: usize, old: bool) -> Option<usize> {
+    let line = u32::try_from(line).ok()?;
+    let file = files.iter().find(|f| f.stat.path == path)?;
+    file.hunks.iter().position(|h| {
+        h.lines
+            .iter()
+            .any(|l| if old { l.old_no } else { l.new_no } == Some(line))
+    })
 }
 
 /// Whether `path` looks like test code: under a `tests` or `__tests__`
@@ -944,7 +973,7 @@ impl Explainer {
             && let Some(saved) = cache.get(key)
             && let Ok(mut explanation) = Explanation::validate(&saved, files)
         {
-            explanation.ground(guard());
+            explanation.ground(guard(), files);
             explanation.questions = self.questions(entry, files);
             return Ok(Answer {
                 explanation,
@@ -965,7 +994,7 @@ impl Explainer {
         if let Some(cache) = &self.cache {
             cache.put(key, extract_json(&out).unwrap_or(&out));
         }
-        explanation.ground(guard());
+        explanation.ground(guard(), files);
         // Asking again keeps the questions: they belong to the change.
         explanation.questions = self.questions(entry, files);
         Ok(Answer {
@@ -1310,6 +1339,7 @@ mod tests {
             to: "b".to_owned(),
             count: 1,
             samples: vec![sample.to_owned()],
+            first: None,
         };
         let guard = Guard {
             delta: StructuralDelta {
@@ -1324,7 +1354,7 @@ mod tests {
             new_edges: vec![edge("src/a.rs:3"), edge("src/z.rs:1")],
             ..Guard::default()
         };
-        e.ground(Some(guard));
+        e.ground(Some(guard), &files);
         let unaccounted: Vec<&str> = e
             .unaccounted_symbols
             .iter()
@@ -1333,10 +1363,52 @@ mod tests {
         assert_eq!(unaccounted, ["silent", "dropped", "new"]);
         assert_eq!(e.unaccounted_edges, [edge("src/z.rs:1")]);
         assert!(e.guard.is_some());
-        e.ground(None);
+        e.ground(None, &files);
         assert!(
             e.guard.is_none() && e.unaccounted_symbols.is_empty() && e.unaccounted_edges.is_empty()
         );
+    }
+
+    #[test]
+    fn a_pointer_accounts_only_for_the_hunk_it_names() {
+        use crate::arch::guard::Guard;
+        use crate::ast::{StructuralDelta, Symbol, SymbolKind};
+
+        let files = crate::git::diff::parse(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-x\n+more\n",
+        )
+        .expect("diff");
+        let answer = r#"{"intent": "x", "steps": [{"title": "s", "refs": [{"file": "src/a.rs", "hunk": 1}]}]}"#;
+        let mut e = Explanation::validate(answer, &files).expect("valid");
+        let at = |line| Symbol {
+            kind: SymbolKind::Function,
+            name: format!("f{line}"),
+            signature: String::new(),
+            line,
+        };
+        let first = files[0].hunks[0]
+            .lines
+            .iter()
+            .find_map(|l| l.new_no)
+            .expect("line");
+        let second = files[0].hunks[1]
+            .lines
+            .iter()
+            .find_map(|l| l.new_no)
+            .expect("line");
+        let guard = Guard {
+            delta: StructuralDelta {
+                added_symbols: vec![
+                    ("src/a.rs".to_owned(), at(first as usize)),
+                    ("src/a.rs".to_owned(), at(second as usize)),
+                ],
+                ..StructuralDelta::default()
+            },
+            ..Guard::default()
+        };
+        e.ground(Some(guard), &files);
+        let left: Vec<usize> = e.unaccounted_symbols.iter().map(|(_, s)| s.line).collect();
+        assert_eq!(left, [second as usize], "the second hunk is never named");
     }
 
     #[test]

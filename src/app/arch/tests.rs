@@ -475,6 +475,29 @@ fn badges_are_checked_for_changes_against_a_model() {
 }
 
 #[test]
+fn only_the_newest_commits_get_badges_a_pass_at_a_time() {
+    let mut app = app(false);
+    app.arch.max_checks = 2;
+    let commits: Vec<Entry> = (0..5)
+        .map(|i| {
+            let mut c = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
+            c.id = format!("c{i}");
+            c
+        })
+        .collect();
+    app.update(Msg::Commits(Ok(commits)));
+    let (_t, a) = analysis(Some(MODEL));
+    let effects = app.update(Msg::ArchLoaded(Ok(a)));
+    let [Effect::CheckEntries(first)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    let ids: Vec<&str> = first.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["c0", "c1"]);
+    // Both newest commits are done: older history is never checked.
+    assert_eq!(app.update(Msg::EntriesChecked(Vec::new())), []);
+}
+
+#[test]
 fn the_model_file_changing_reads_the_architecture_again() {
     let mut app = app(false);
     let effects = app.update(Msg::Changed([Change::Arch].into()));
@@ -492,6 +515,7 @@ fn the_model_file_changing_reads_the_architecture_again() {
 #[test]
 fn a_change_check_is_kept_for_its_explanation() {
     let mut app = app(false);
+    app.arch.pending_checks.extend([7, 8]);
     app.update(Msg::ChangeChecked {
         key: 7,
         guard: Some(Box::new(Guard::default())),
@@ -502,6 +526,23 @@ fn a_change_check_is_kept_for_its_explanation() {
         guard: None,
     });
     assert!(app.arch.guards[&8].is_none());
+    // A check nobody asked for (or asked for against an older model).
+    app.update(Msg::ChangeChecked {
+        key: 9,
+        guard: Some(Box::new(Guard::default())),
+    });
+    assert!(!app.arch.guards.contains_key(&9));
+    app.arch.pending_checks.insert(10);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    app.update(Msg::ChangeChecked {
+        key: 10,
+        guard: None,
+    });
+    assert!(
+        !app.arch.guards.contains_key(&10),
+        "the model changed meanwhile"
+    );
     assert!(matches!(app.views.last(), None | Some(View::Detail(_))));
 }
 
@@ -521,9 +562,13 @@ fn components_know_their_branches_and_recent_commits() {
         binary: false,
     }];
     let mut old = c.clone();
-    old.time = app.now - ACTIVITY_SECS - 1;
+    app.hotspots.window = crate::hotspots::Window::Week;
+    old.time = app.now - 7 * 24 * 60 * 60 - 1;
     app.feed.commits = vec![c, old];
     assert_eq!(app.component_activity("app"), 1);
+    app.hotspots.window = crate::hotspots::Window::All;
+    assert_eq!(app.component_activity("app"), 2);
+    app.hotspots.window = crate::hotspots::Window::Week;
     assert_eq!(app.component_activity("jobs"), 0);
     assert_eq!(app.component_activity("nope"), 0);
     assert_eq!(app.component_branches("app"), Vec::<String>::new());
@@ -545,5 +590,44 @@ fn a_violation_request_names_the_rule_and_why() {
     assert_eq!(
         violation_request(&v),
         "This breaks the architecture rule `pure`: app must not use crate::jobs::run (part of jobs), because App stays pure. Remove the dependency without changing behaviour, moving the work to where the rule allows it."
+    );
+}
+
+#[test]
+fn g_goes_to_the_top_when_the_model_is_committed() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    select(&mut app, ArchItem::Drift);
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(press(&mut app, KeyCode::Char('g')), [], "no agent run");
+    assert_eq!(app.arch.target, 0);
+    assert!(app.arch.describing.is_none());
+}
+
+#[test]
+fn badges_asked_for_against_an_older_model_are_dropped() {
+    let mut app = app(false);
+    app.update(Msg::Worktree(Ok(Some(Entry::uncommitted()))));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    // The model changes while that pass runs.
+    let (_t2, b) = analysis(Some(&MODEL.replace("stay pure", "still pure")));
+    app.update(Msg::ArchLoaded(Ok(b)));
+    let badge = Badge {
+        violations: 9,
+        drift: 0,
+        api: 0,
+    };
+    let effects = app.update(Msg::EntriesChecked(vec![(Entry::uncommitted().id, badge)]));
+    assert!(
+        app.arch.badges.is_empty(),
+        "worked out against the old model"
+    );
+    assert!(
+        matches!(effects.as_slice(), [Effect::CheckEntries(e)] if e.len() == 1),
+        "checked again: {effects:?}"
     );
 }

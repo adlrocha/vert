@@ -376,7 +376,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Arch",
         &[
-            ("a g r", "ask / agent describes it / rescan"),
+            ("a g r", "ask / describe (no model) / rescan"),
             ("w f", "write .vert/arch.toml / fix"),
         ],
     ),
@@ -2670,6 +2670,14 @@ summary = "Only 16 colours"
             s.contains("the model no longer says what the code does"),
             "{s}"
         );
+        // A model that stops reading keeps the last read, and says so.
+        app.update(Msg::ArchLoaded(Err("bad toml at line 9".to_owned())));
+        let s = screen(&mut app, 160, 30);
+        assert!(
+            s.contains("can't read the model now") && s.contains("bad toml at line 9"),
+            "{s}"
+        );
+        app.update(Msg::ArchLoaded(Err("x".to_owned())));
         // The question prompt and the confirmation draw over the tab.
         app.arch.question = Some("why?".to_owned());
         let s = screen(&mut app, 120, 30);
@@ -2727,10 +2735,7 @@ summary = "Only 16 colours"
             ..crate::arch::guard::Guard::default()
         };
         // While the agent works, vert's own check shows at once.
-        app.update(Msg::ChangeChecked {
-            key,
-            guard: Some(Box::new(guard.clone())),
-        });
+        app.arch.guards.insert(key, Some(Box::new(guard.clone())));
         let s = screen(&mut app, 140, 30);
         assert!(s.contains("Shape and guardrails, checked by vert"), "{s}");
         assert!(s.contains("src/main.rs:1 pure-app"), "{s}");
@@ -2750,7 +2755,7 @@ summary = "Only 16 colours"
           "concerns": []
         }"#;
         let mut explanation = Explanation::validate(answer, &files).expect("valid");
-        explanation.ground(Some(guard));
+        explanation.ground(Some(guard), &files);
         app.update(Msg::Explained {
             key,
             result: Ok(Answer {

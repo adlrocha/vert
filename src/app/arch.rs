@@ -88,6 +88,12 @@ pub struct ArchState {
     /// (a branch with new commits) is checked again.
     checked: HashMap<String, Target>,
     badge_load: Loader,
+    /// Whether the badge pass under way was asked for against a model that
+    /// has changed since, so its answer is dropped.
+    stale_badges: bool,
+    /// Changes whose check was asked for against the current model; a
+    /// check that lands for any other is from an older model and dropped.
+    pub(super) pending_checks: std::collections::HashSet<u64>,
     /// Most changes checked for badges in one pass.
     pub max_checks: usize,
     /// Architecture checks of diffs, by [`crate::explain::diff_key`], for
@@ -254,9 +260,6 @@ pub fn violation_request(v: &Violation) -> String {
     )
 }
 
-/// How far back a component's recent activity goes, in seconds.
-pub const ACTIVITY_SECS: i64 = 7 * 24 * 60 * 60;
-
 impl App {
     /// `effects` and, once the architecture has been read, a new read: a
     /// fix may have mended (or broken) a rule.
@@ -265,6 +268,33 @@ impl App {
             effects.extend(self.request_arch());
         }
         effects
+    }
+
+    /// The check of the change an open explanation is about, when it has
+    /// none yet and the model has come: an explanation opened before the
+    /// model was read gets its guardrails too.
+    fn check_open_explanation(&mut self) -> Option<Effect> {
+        let modelled = self
+            .arch
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.source != Source::Scan);
+        let Some(super::View::Explain(v)) = self.views.last() else {
+            return None;
+        };
+        if !modelled
+            || self.arch.guards.contains_key(&v.key)
+            || self.arch.pending_checks.contains(&v.key)
+        {
+            return None;
+        }
+        let (key, entry, files) = (v.key, self.rooted(&v.entry), v.files.clone());
+        self.arch.pending_checks.insert(key);
+        Some(Effect::CheckChange {
+            key,
+            entry: Box::new(entry),
+            files,
+        })
     }
 
     /// The architecture's messages: what was read, described, written,
@@ -308,8 +338,8 @@ impl App {
             .collect()
     }
 
-    /// How many commits of the feed from the last [`ACTIVITY_SECS`] touch
-    /// the files of component `name`.
+    /// How many commits of the feed within the Hotspots tab's window (`w`
+    /// there) touch the files of component `name`.
     #[must_use]
     pub fn component_activity(&self, name: &str) -> usize {
         let Some(files) = self.arch.component_files.get(name) else {
@@ -319,7 +349,12 @@ impl App {
         self.feed
             .commits
             .iter()
-            .filter(|c| self.now - c.time <= ACTIVITY_SECS)
+            .filter(|c| {
+                self.hotspots
+                    .window
+                    .seconds()
+                    .is_none_or(|w| self.now - c.time <= w)
+            })
             .filter(|c| c.files.iter().any(|f| files.contains(f.path.as_str())))
             .count()
     }
@@ -397,6 +432,7 @@ impl App {
             Ok(a) => self.set_analysis(a),
             Err(e) => self.arch.error = Some(e),
         }
+        effects.extend(self.check_open_explanation());
         effects.extend(self.request_badges(true));
         effects.extend(self.auto_describe());
         if follow_up {
@@ -440,9 +476,12 @@ impl App {
         self.arch.analysis = Some(a);
         self.arch.error = None;
         if changed {
-            // Badges were worked out against the old model.
+            // Badges were worked out against the old model, and any still
+            // on their way were too.
             self.arch.checked.clear();
             self.arch.guards.clear();
+            self.arch.pending_checks.clear();
+            self.arch.stale_badges = self.arch.badge_load.in_flight;
         }
         let len = self.arch.items().len();
         self.arch.pos.move_by(0, len);
@@ -450,9 +489,10 @@ impl App {
     }
 
     /// Asks for the badges of the changes on show that have none for their
-    /// current target: the uncommitted changes (always, as they move),
-    /// the newest commits and the branches, at most
-    /// [`ArchState::max_checks`] of them.
+    /// current target: the uncommitted changes (again when `worktree`, as
+    /// they move), the branches, and the newest [`ArchState::max_checks`]
+    /// commits, at most that many in one pass; the next pass follows when
+    /// one is done.
     pub(super) fn request_badges(&mut self, worktree: bool) -> Vec<Effect> {
         let modelled = self
             .arch
@@ -465,13 +505,20 @@ impl App {
         if worktree && let Some(w) = &self.feed.worktree {
             self.arch.checked.remove(&w.id);
         }
-        let candidates = self.feed.worktree.iter().chain(&self.feed.commits).chain(
-            self.branches
-                .list
-                .branches
-                .iter()
-                .filter_map(|b| b.changes.as_ref()),
-        );
+        // Uncommitted work, then every line of work, then only the newest
+        // commits: older history is never checked.
+        let candidates = self
+            .feed
+            .worktree
+            .iter()
+            .chain(
+                self.branches
+                    .list
+                    .branches
+                    .iter()
+                    .filter_map(|b| b.changes.as_ref()),
+            )
+            .chain(self.feed.commits.iter().take(self.arch.max_checks));
         let entries: Vec<Entry> = candidates
             .filter(|e| self.arch.checked.get(&e.id) != Some(&e.target))
             .take(self.arch.max_checks)
@@ -488,18 +535,23 @@ impl App {
 
     /// Badges came for some changes.
     pub(super) fn on_entries_checked(&mut self, badges: Vec<(String, Badge)>) -> Vec<Effect> {
-        let follow_up = self.arch.badge_load.finish();
-        self.arch.badges.extend(badges);
-        if follow_up {
-            // Only the changes still without a badge for their target.
+        self.arch.badge_load.finish();
+        if std::mem::take(&mut self.arch.stale_badges) {
             self.arch.badge_load = Loader::default();
             return self.request_badges(false);
         }
-        Vec::new()
+        self.arch.badges.extend(badges);
+        // The next pass, if any change is still without a badge for its
+        // target; the candidates are bounded, so this ends.
+        self.arch.badge_load = Loader::default();
+        self.request_badges(false)
     }
 
     /// The architecture check of the diff `key` came.
     pub(super) fn on_change_checked(&mut self, key: u64, guard: Option<Box<Guard>>) {
+        if !self.arch.pending_checks.remove(&key) {
+            return;
+        }
         if let Some(g) = &guard
             && let Some(id) = self.views.iter().rev().find_map(|v| match v {
                 super::View::Explain(x) if x.key == key => Some(x.entry.id.clone()),
@@ -560,6 +612,11 @@ impl App {
     /// Keys of the Arch tab, after the keys every tab shares.
     pub(super) fn on_arch_key(&mut self, key: &KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let committed = self
+            .arch
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.source == Source::Committed);
         let a = &mut self.arch;
         let half = isize::try_from(half_page(a.height)).unwrap_or(1);
         let bottom = max_scroll(a.rows, a.height);
@@ -567,7 +624,10 @@ impl App {
             a.scroll = a.scroll.saturating_add_signed(delta).min(bottom);
         };
         match (key.code, a.pane) {
-            (KeyCode::Char('g'), _) => return self.describe(),
+            // With a committed model there is nothing to describe: `g`
+            // goes to the top, as everywhere else.
+            (KeyCode::Char('g'), _) if !committed => return self.describe(),
+            (KeyCode::Char('g') | KeyCode::Home, Pane::Detail) => a.select(isize::MIN),
             (KeyCode::Char('a'), _) => self.start_arch_question(),
             (KeyCode::Char('w'), _) => return self.export_arch(),
             (KeyCode::Char('f'), _) => self.fix_violation(),
