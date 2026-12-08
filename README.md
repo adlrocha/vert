@@ -563,6 +563,9 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   breaking a rule: a dependency `allow_components` doesn't list, a source
   file no component claims or several do, an item a component `owns` that
   none of its files exports, or a `verified_by` file that is gone.
+- Hidden files and directories (`.github/`, `.storybook/`) and
+  `.gitignore`d paths are never read, so a component made only of them has
+  no files.
 - `ignore_paths` lists globs no check looks at; it defaults to lock files,
   `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
   generated (`*.generated.*`), minified (`*.min.js`) and declaration
@@ -663,7 +666,9 @@ cargo llvm-cov --summary-only                # coverage
 file changes come in as `Msg`s. I/O goes out as `Effect`s, which `jobs::run`
 performs on worker threads. The binary (`main.rs`) is only terminal setup and
 the event loop, plus the effects that need the terminal or change what
-workers are handed: quitting, the editor, and switching the agent (`M`). This keeps all interaction logic testable without a terminal.
+workers are handed: quitting, the editor, and switching the agent (`M`).
+Before the event loop starts, it hands `vert check` and `vert arch` to
+`arch::cli::run`, which runs without the terminal UI. This keeps all interaction logic testable without a terminal.
 
 | Module      | Responsibility                                                   |
 | ----------- | ---------------------------------------------------------------- |

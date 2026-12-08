@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use serde::Serialize;
 
-use super::check::{ApiChangeKind, CheckReport, Checker, EdgeFact};
+use super::check::{ApiChangeKind, CheckReport, Checker};
 use super::{MODEL_PATH, Settings, Source, bootstrap};
 use crate::ast;
 use crate::config::{ArchCommand, CheckArgs, Config, Open};
@@ -46,7 +46,8 @@ pub fn run(config: &Config) -> Option<ExitCode> {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(FAILED),
         Err(e) => {
-            eprintln!("vert: {e}");
+            // Model ids are quoted back in errors: never raw to the terminal.
+            eprint!("{}", sanitized(&format!("vert: {e}")));
             ExitCode::from(BROKEN)
         }
     })
@@ -69,7 +70,11 @@ pub fn execute(config: &Config, out: &mut dyn Write) -> Option<Result<bool, Stri
         }) => init(
             config,
             &config.arch_settings(),
-            (*force, *scan_only, *cache),
+            InitFlags {
+                force: *force,
+                scan_only: *scan_only,
+                cache: *cache,
+            },
             out,
         ),
         Some(Open::Arch {
@@ -299,10 +304,47 @@ fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -
     s
 }
 
+/// The flags of `vert arch init`.
+#[derive(Debug, Clone, Copy, Default)]
+struct InitFlags {
+    /// Replace an existing `.vert/arch.toml`.
+    force: bool,
+    /// Write the inferred components alone, without an agent.
+    scan_only: bool,
+    /// Keep the model in vert's cache instead of the repository.
+    cache: bool,
+}
+
+/// Stops the agents in `groups` and exits when vert is interrupted or
+/// terminated, until the returned handle is closed: an agent runs in a
+/// process group of its own, which the terminal's Ctrl-C doesn't reach.
+///
+/// # Errors
+/// A message when the signal handler can't be installed.
+#[cfg(unix)]
+fn stop_on_signal(groups: &Groups) -> Result<signal_hook::iterator::Handle, String> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
+        .map_err(|e| format!("can't watch for Ctrl-C: {e}"))?;
+    let handle = signals.handle();
+    let groups = groups.clone();
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            groups.stop_all();
+            std::process::exit(128 + signal);
+        }
+    });
+    Ok(handle)
+}
+
 fn init(
     config: &Config,
     settings: &Settings,
-    (force, scan_only, cache): (bool, bool, bool),
+    InitFlags {
+        force,
+        scan_only,
+        cache,
+    }: InitFlags,
     out: &mut dyn Write,
 ) -> Result<bool, String> {
     let (repo, root) = open(config)?;
@@ -337,7 +379,11 @@ fn init(
             ),
         )?;
         let groups = Groups::default();
+        #[cfg(unix)]
+        let watching = stop_on_signal(&groups)?;
         let refined = bootstrap::refine(&explainer, &facts, &skeleton, &files, &groups);
+        #[cfg(unix)]
+        watching.close();
         groups.stop_all();
         refined?
     };
@@ -400,7 +446,6 @@ struct ComponentOutput<'a> {
 struct StatusOutput<'a> {
     model: &'a str,
     components: Vec<ComponentOutput<'a>>,
-    edges: &'a [EdgeFact],
     report: &'a CheckReport,
 }
 
@@ -423,7 +468,6 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         let text = serde_json::to_string_pretty(&StatusOutput {
             model: analysis.source.label(),
             components,
-            edges: &report.component_edges,
             report,
         })
         .map_err(|e| e.to_string())?;
@@ -523,6 +567,29 @@ reason = "App stays pure"
         let mut out = Vec::new();
         let result = execute(&config, &mut out).expect("a check subcommand");
         (result, String::from_utf8(out).expect("utf8"))
+    }
+
+    #[test]
+    fn errors_and_reports_reach_the_terminal_sanitized() {
+        let t = rust_repo();
+        t.write(
+            MODEL_PATH,
+            "version = 1\n[components.\"\\u001b[2Japp\"]\npaths = [\"src/**\"]\n",
+        );
+        let (ok, _) = vert(&t, &["check", "{repo}"]);
+        let e = ok.expect_err("an invalid id");
+        assert!(e.contains('\u{1b}'), "the error quotes the id: {e:?}");
+        assert!(!sanitized(&format!("vert: {e}")).contains('\u{1b}'));
+        assert_eq!(sanitized("a\nb"), "a\nb\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signal_watch_can_be_closed() {
+        let groups = Groups::default();
+        let watching = stop_on_signal(&groups).expect("installed");
+        watching.close();
+        assert!(watching.is_closed());
     }
 
     #[test]
@@ -635,7 +702,10 @@ reason = "App stays pure"
         let ok = init(
             &Config::parse_from(line),
             &settings,
-            (false, true, false),
+            InitFlags {
+                scan_only: true,
+                ..InitFlags::default()
+            },
             &mut out,
         );
         let text = String::from_utf8(out).expect("utf8");
@@ -674,7 +744,16 @@ reason = "App stays pure"
         ];
         let config = Config::parse_from(line);
         let mut out = Vec::new();
-        let ok = init(&config, &settings, (false, true, true), &mut out);
+        let ok = init(
+            &config,
+            &settings,
+            InitFlags {
+                scan_only: true,
+                cache: true,
+                ..InitFlags::default()
+            },
+            &mut out,
+        );
         let text = String::from_utf8(out).expect("utf8");
         assert_eq!(ok, Ok(true), "{text}");
         assert!(text.contains("Cached the model"), "{text}");
@@ -691,7 +770,16 @@ reason = "App stays pure"
             cache: None,
             ..settings
         };
-        let refused = init(&config, &none, (false, true, true), &mut Vec::new());
+        let refused = init(
+            &config,
+            &none,
+            InitFlags {
+                scan_only: true,
+                cache: true,
+                ..InitFlags::default()
+            },
+            &mut Vec::new(),
+        );
         assert!(refused.is_err_and(|e| e.contains("no cache directory")));
     }
 

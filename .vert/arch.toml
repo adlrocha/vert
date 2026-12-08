@@ -11,7 +11,7 @@ role = "Crate root and the thin binary: terminal setup, the event loop, and disp
 paths = ["src/app.rs", "src/app/**"]
 role = "Pure Elm-style state machine: App::update(Msg) -> Vec<Effect>"
 owns = ["App", "Msg", "Effect"]
-allow_components = ["arch", "ast", "entry", "explain", "fix", "git", "github", "search", "support", "ui", "watch"]
+allow_components = ["entry", "explain", "fix", "git", "github", "search", "support", "ui", "watch"]
 
 [components.ui]
 paths = ["src/ui/**", "src/theme.rs"]
