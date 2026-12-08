@@ -139,6 +139,42 @@ pub struct Analysis {
     pub files: Vec<(String, FileFacts)>,
 }
 
+/// The files of the repository at `root` that `ignoring`'s `ignore_paths`
+/// let through, read (at most `max_files` of those vert understands), and
+/// how many were left out past that.
+///
+/// # Errors
+/// A message when `ignoring`'s globs don't compile.
+pub fn read_repo(
+    repo: &ast::Repo,
+    root: &Path,
+    ignoring: &ArchModel,
+    max_files: usize,
+) -> Result<(Vec<(String, FileFacts)>, usize), String> {
+    let matcher = model::Matcher::new(ignoring).map_err(|e| e.to_string())?;
+    let (paths, skipped) = check::list_files(root, max_files, &matcher);
+    Ok((check::scan(repo, &paths), skipped))
+}
+
+/// `files` (read by [`read_repo`], `skipped` left out) checked against
+/// `model` as a whole repository: the one place a truncated read is
+/// recorded, so `--strict` treats every caller alike.
+///
+/// # Errors
+/// A message when `model` doesn't compile.
+pub fn check_repo(
+    model: &ArchModel,
+    repo: &ast::Repo,
+    files: &[(String, FileFacts)],
+    skipped: usize,
+) -> Result<CheckReport, String> {
+    let mut report = Checker::new(model)
+        .map(|c| c.check(repo, files, true))
+        .map_err(|e| e.to_string())?;
+    report.truncated(skipped);
+    Ok(report)
+}
+
 /// Reads every file of the repository at `root` (at most
 /// `settings.max_files`) and checks it against its model, or against a
 /// skeleton inferred from the files when it has none.
@@ -152,15 +188,10 @@ pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analy
     let ignoring = loaded
         .as_ref()
         .map_or_else(ArchModel::default, |(m, _)| m.clone());
-    let matcher = model::Matcher::new(&ignoring).map_err(|e| e.to_string())?;
-    let (paths, skipped) = check::list_files(root, settings.max_files, &matcher);
-    let files = check::scan(&repo, &paths);
+    let (files, skipped) = read_repo(&repo, root, &ignoring, settings.max_files)?;
     let (model, source) =
         loaded.unwrap_or_else(|| (bootstrap::skeleton(&files, settings.depth), Source::Scan));
-    let mut report = Checker::new(&model)
-        .map(|c| c.check(&repo, &files, true))
-        .map_err(|e| e.to_string())?;
-    report.truncated(skipped);
+    let report = check_repo(&model, &repo, &files, skipped)?;
     Ok(Analysis {
         model,
         source,

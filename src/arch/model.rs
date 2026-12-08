@@ -269,6 +269,28 @@ pub(super) fn clean(text: &str) -> String {
         .join(" ")
 }
 
+/// `path` as a glob that matches exactly it: each glob character (`*`,
+/// `?`, `[`, `]`, `{`, `}`) is put in a class of its own.
+///
+/// ```
+/// use vert::arch::model::{literal, matches_any};
+/// assert_eq!(literal("app/[slug]/page.tsx"), "app/[[]slug[]]/page.tsx");
+/// assert!(matches_any(&literal("app/[slug]/page.tsx"), &["app/[slug]/page.tsx"]));
+/// assert!(!matches_any(&literal("a/*.rs"), &["a/b.rs"]));
+/// ```
+#[must_use]
+pub fn literal(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            if "*?[]{}".contains(c) {
+                format!("[{c}]")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Whether glob `pattern` compiles and matches one of `paths`, the way a
 /// component's `paths` match.
 #[must_use]

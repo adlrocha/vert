@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 
 use super::check::{CheckReport, Checker};
-use super::model::{ArchModel, Boundary, Component, Decision, Flow, Invariant, Matcher};
+use super::model::{ArchModel, Boundary, Component, Decision, Flow, Invariant, Matcher, literal};
 use crate::ast::{self, FileFacts};
 use crate::explain::agent::{self, Access, Groups};
 use crate::explain::{Explainer, extract_json, snippet};
@@ -118,14 +118,16 @@ pub fn skeleton(files: &[(String, FileFacts)], depth: usize) -> ArchModel {
             // file named after it (`src/app.rs`) is listed on its own;
             // anything else under it by the directory.
             if key == "." || sub_key(&key, path) == key {
-                paths.insert(path.to_owned());
+                paths.insert(literal(path));
             } else {
-                paths.insert(format!("{key}/**"));
+                paths.insert(format!("{}/**", literal(&key)));
             }
         }
         // A file under the directory glob needs no entry of its own.
-        if paths.contains(&format!("{key}/**")) {
-            paths.retain(|p| !p.starts_with(&format!("{key}/")) || p.ends_with("/**"));
+        let tree = format!("{}/**", literal(&key));
+        if paths.contains(&tree) {
+            let under = format!("{}/", literal(&key));
+            paths.retain(|p| !p.starts_with(&under) || *p == tree);
         }
         let short = key
             .rsplit('/')
@@ -464,7 +466,8 @@ fn cover(
     }
     // Only the files left out: the skeleton's globs would claim files the
     // answer already placed.
-    for (c, paths) in missing {
+    for (c, files) in missing {
+        let paths = files.iter().map(|f| literal(f)).collect();
         model.components.insert(
             names.take(&c),
             Component {
@@ -826,6 +829,33 @@ mod tests {
         assert!(report.drift.is_empty(), "{:?}", report.drift);
         let e = from_agent("\u{1b}[2Jnot json", &skel, &repo, &files).expect_err("no json");
         assert!(!e.contains('\u{1b}'), "{e}");
+    }
+
+    #[test]
+    fn paths_with_glob_characters_are_kept_literally() {
+        let files: Vec<(String, FileFacts)> = [
+            "app/layout.tsx",
+            "app/page.tsx",
+            "app/api/route.ts",
+            "app/[slug]/page.tsx",
+            "app/[slug]/view.tsx",
+            "lib/{x}.ts",
+        ]
+        .iter()
+        .map(|p| ((*p).to_owned(), facts(&[], &[])))
+        .collect();
+        let model = skeleton(&files, 1);
+        assert!(model.validate().is_ok());
+        let (_d, repo) = repo();
+        let report = Checker::new(&model)
+            .expect("checker")
+            .check(&repo, &files, false);
+        let unmapped: Vec<_> = report
+            .drift
+            .iter()
+            .filter(|d| d.kind == super::super::check::DriftKind::UnmappedFile)
+            .collect();
+        assert!(unmapped.is_empty(), "{unmapped:?}");
     }
 
     #[test]

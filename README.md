@@ -552,7 +552,7 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   inside it after a `::` or `/`: `std::fs` matches `std::fs::File` but not
   `std::fsx`, `net/http` matches `net/http/httptest`, and `fs` matches
   `fs/promises` and `node:fs`. Imports are matched as written (a leading
-  `::` aside). `use git2 as g;` is the import `git2`, so it is caught, but
+  `::` or `node:` aside). `use git2 as g;` is the import `git2`, so it is caught, but
   a later path through the alias (`g::Repository::open()`) or through a
   module brought in earlier (`use crate::explain::agent; agent::run()`) is
   not: to keep a component out of another component, name it in

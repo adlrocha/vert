@@ -54,21 +54,52 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Writes through a temporary file readable by its owner only, so a reader
-/// never sees half a model.
 /// Writes `text` to `path` through a temporary file beside it, created
-/// with permissions `mode` (on Unix), then renamed over `path`.
+/// with permissions `mode` (on Unix), then renamed over `path`, so a reader
+/// never sees half a file.
+///
+/// The temporary file is created exclusively (`create_new`), which never
+/// follows or reuses an existing file or link, under a name no checkout
+/// can know in advance; it is removed when the write or the rename fails.
 pub(super) fn write_atomic(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    options.open(&tmp)?.write_all(text.as_bytes())?;
-    std::fs::rename(&tmp, path)
+    const TRIES: u32 = 16;
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut last = None;
+    for attempt in 0..TRIES {
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}.{nanos:x}.{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return written;
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temporary file name")))
 }
 
 /// A stable name for the repository whose git directory is `git_dir`
@@ -102,6 +133,27 @@ mod tests {
         }
         let blocked = ArchCache::new(cache.path("abc").join("sub"));
         assert!(blocked.put("x", "y").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writes_replace_a_link_instead_of_following_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").expect("write");
+        let target = dir.path().join("arch.toml");
+        std::os::unix::fs::symlink(&victim, &target).expect("link");
+        write_atomic(&target, "model", 0o644).expect("written");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "model");
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .expect("meta")
+                .file_type()
+                .is_symlink()
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path()).expect("dir").collect();
+        assert_eq!(left.len(), 2, "no temporary file left behind");
     }
 
     #[test]

@@ -124,10 +124,8 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
     let facts = ast::Repo::new(&root);
     let (report, scope) = match (args.diff.as_deref(), args.working) {
         (None, false) => {
-            let (paths, skipped) =
-                super::check::list_files(&root, settings.max_files, checker.matcher());
-            let mut report = checker.check(&facts, &super::check::scan(&facts, &paths), true);
-            report.truncated(skipped);
+            let (files, skipped) = super::read_repo(&facts, &root, &model, settings.max_files)?;
+            let report = super::check_repo(&model, &facts, &files, skipped)?;
             (report, "whole repository".to_owned())
         }
         (Some(""), _) | (None, true) => {
@@ -205,6 +203,21 @@ fn plural(n: usize, word: &str) -> String {
 /// A report for people.
 #[must_use]
 pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
+    // Paths, imports and ids come from the checkout: never raw to the
+    // terminal.
+    sanitized(&render_raw(report, source, scope, strict))
+}
+
+/// `text`, line by line, with control characters replaced.
+fn sanitized(text: &str) -> String {
+    text.lines().fold(String::new(), |mut out, l| {
+        out.push_str(&crate::highlight::sanitize(l));
+        out.push('\n');
+        out
+    })
+}
+
+fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
     let mut s = format!(
         "vert check · {} · {scope} · {}\n",
         source.label(),
@@ -247,9 +260,9 @@ pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -
             "△ {}{}",
             report.drift.len(),
             if strict {
-                " drift (fails with --strict)"
-            } else {
                 " drift"
+            } else {
+                " drift (fails with --strict)"
             }
         );
         for d in &report.drift {
@@ -300,10 +313,12 @@ fn init(
         ));
     }
     let facts = ast::Repo::new(&root);
-    let ignoring = super::model::Matcher::new(&super::model::ArchModel::default())
-        .map_err(|e| e.to_string())?;
-    let (paths, skipped) = super::check::list_files(&root, settings.max_files, &ignoring);
-    let files = super::check::scan(&facts, &paths);
+    let (files, skipped) = super::read_repo(
+        &facts,
+        &root,
+        &super::model::ArchModel::default(),
+        settings.max_files,
+    )?;
     let skeleton = bootstrap::skeleton(&files, settings.depth);
     if skeleton.components.is_empty() {
         return Err("found no Rust, TypeScript or Go files to model".to_owned());
@@ -342,10 +357,7 @@ fn init(
         super::write(&root, &model)?;
         format!("Wrote {MODEL_PATH}")
     };
-    let mut report = Checker::new(&model)
-        .map(|c| c.check(&facts, &files, true))
-        .map_err(|e| e.to_string())?;
-    report.truncated(skipped);
+    let report = super::check_repo(&model, &facts, &files, skipped)?;
     emit(
         out,
         &format!(
@@ -452,10 +464,17 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         plural(report.drift.len(), "drift item"),
         languages(report),
     );
+    if report.skipped_files > 0 {
+        let _ = writeln!(
+            s,
+            "{} left out past --arch-max-files",
+            plural(report.skipped_files, "file")
+        );
+    }
     if analysis.source == Source::Scan {
         s.push_str("No model yet: run `vert arch init` to write one.\n");
     }
-    emit(out, &s)?;
+    emit(out, &sanitized(&s))?;
     Ok(true)
 }
 
@@ -746,6 +765,22 @@ reason = "App stays pure"
     }
 
     #[test]
+    fn status_says_when_files_were_left_out_and_output_is_sanitized() {
+        let t = rust_repo();
+        let (ok, text) = vert(&t, &["arch", "status", "{repo}", "--arch-max-files", "1"]);
+        assert_eq!(ok, Ok(true));
+        assert!(text.contains("left out past --arch-max-files"), "{text}");
+        // A file name with an escape byte, in no component.
+        t.write("src/\u{1b}[2J.rs", "pub fn x() {}\n");
+        // Ignored files in a diff are never read: no API change from them.
+        t.write("vendor/dep.rs", "pub fn vendored() {}\n");
+        let (_, text) = vert(&t, &["check", "{repo}", "--working"]);
+        assert!(!text.contains("vendored"), "{text}");
+        assert!(text.contains("belongs to no component"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+
+    #[test]
     fn status_summarises_components_and_dependencies() {
         let t = rust_repo();
         t.write("src/app.rs", "use crate::jobs::run;\n");
@@ -786,10 +821,12 @@ reason = "App stays pure"
             }],
             ..CheckReport::default()
         };
-        let text = render(&report, Source::Cached, "whole repository", true);
+        let text = render(&report, Source::Cached, "whole repository", false);
         assert!(text.contains("2 files left out"), "{text}");
         assert!(text.contains("1 other"));
         assert!(text.contains("△ 1 drift (fails with --strict)"));
+        let strict = render(&report, Source::Cached, "whole repository", true);
+        assert!(strict.contains("△ 1 drift\n"), "{strict}");
         assert!(text.contains("owned item missing: a owns X\n"), "{text}");
     }
 }

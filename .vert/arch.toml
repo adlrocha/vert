@@ -35,7 +35,7 @@ owns = ["Fixer", "Request"]
 
 [components.git]
 paths = ["src/git/**"]
-role = "Reading the repository: feed entries, branches and worktrees, collisions, diffs, and committing a fix's edits"
+role = "Reading the repository: feed entries, branches and worktrees, collisions, diffs, both sides of a change, and committing a fix's edits"
 
 [components.github]
 paths = ["src/github.rs"]

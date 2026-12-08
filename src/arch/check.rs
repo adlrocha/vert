@@ -502,6 +502,13 @@ impl<'m> Checker<'m> {
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
+        // Ignored files can't break a rule or change an API: never read.
+        let files: Vec<FileDiff> = files
+            .iter()
+            .filter(|f| !self.matcher.is_ignored(&f.stat.path))
+            .cloned()
+            .collect();
+        let files = files.as_slice();
         let touched: Vec<(String, FileFacts)> = files
             .iter()
             .filter(|f| f.stat.status != FileStatus::Deleted)
