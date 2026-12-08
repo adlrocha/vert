@@ -15,6 +15,15 @@ use super::{
 /// Test function prefixes `go test` runs.
 const TEST_PREFIXES: [&str; 4] = ["Test", "Benchmark", "Fuzz", "Example"];
 
+/// Whether `name` is a Go test function: a test prefix not followed by a
+/// lowercase letter (`TestLogin`, `Test`, `Test_x`, but not `Testify`).
+fn is_test_name(name: &str) -> bool {
+    TEST_PREFIXES.iter().any(|p| {
+        name.strip_prefix(p)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+    })
+}
+
 impl Repo {
     /// The nearest `go.mod` at or above `dir`: its directory and module path.
     fn go_mod(&self, dir: &str) -> Option<(String, String)> {
@@ -129,7 +138,7 @@ fn declarations(decl: Node<'_>, source: &str, test_file: bool, facts: &mut FileF
             let Some(name) = decl.child_by_field_name("name").map(|n| text(n, source)) else {
                 return;
             };
-            if test_file && TEST_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            if test_file && is_test_name(name) {
                 facts.tests.push(name.to_owned());
             }
             if exported(name) {
@@ -295,10 +304,16 @@ mod tests {
     #[test]
     fn tests_live_in_test_files() {
         let (_d, repo) = repo(&[]);
-        let source = "package store\nfunc TestOpen(t *testing.T) {}\nfunc BenchmarkOpen(b *testing.B) {}\nfunc FuzzX(f *testing.F) {}\nfunc ExampleOpen() {}\nfunc helper() {}\n";
+        let source = "package store\nfunc TestOpen(t *testing.T) {}\nfunc BenchmarkOpen(b *testing.B) {}\nfunc FuzzX(f *testing.F) {}\nfunc ExampleOpen() {}\nfunc helper() {}\nfunc Testify() {}\nfunc Test_x(t *testing.T) {}\n";
         assert_eq!(
             repo.facts("store/store_test.go", source).tests,
-            ["TestOpen", "BenchmarkOpen", "FuzzX", "ExampleOpen"]
+            [
+                "TestOpen",
+                "BenchmarkOpen",
+                "FuzzX",
+                "ExampleOpen",
+                "Test_x"
+            ]
         );
         assert_eq!(
             repo.facts("store/store.go", source).tests,

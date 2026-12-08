@@ -534,7 +534,8 @@ fn specificity(pattern: &str) -> usize {
 pub struct Placement {
     /// The component chosen: the one whose matching glob is most specific.
     pub component: String,
-    /// Every other component that matched too.
+    /// Other components whose globs match it just as specifically: a
+    /// tie the model should resolve.
     pub also: Vec<String>,
 }
 
@@ -596,10 +597,15 @@ impl Matcher {
             .collect();
         // Most specific first; names break ties.
         matched.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-        let (_, first) = *matched.first()?;
+        let (top, first) = *matched.first()?;
+        // Only a tie at the top is ambiguous: a more specific glob wins.
         Some(Placement {
             component: first.to_owned(),
-            also: matched[1..].iter().map(|(_, n)| (*n).to_owned()).collect(),
+            also: matched[1..]
+                .iter()
+                .filter(|(spec, _)| *spec == top)
+                .map(|(_, n)| (*n).to_owned())
+                .collect(),
         })
     }
 
@@ -786,7 +792,19 @@ summary = "s"
             both.component, "ui",
             "src/**/*.ui.rs has more literal characters"
         );
-        assert_eq!(both.also, ["app"]);
+        assert!(both.also.is_empty(), "a more specific glob is no tie");
+        let tie = ArchModel::from_toml(
+            "version = 1\n[components.a]\npaths = [\"src/t/*.rs\"]\n[components.b]\npaths = [\"src/*/a.rs\"]\n",
+        )
+        .expect("valid");
+        let tied = Matcher::new(&tie)
+            .expect("globs")
+            .place("src/t/a.rs")
+            .expect("placed");
+        assert_eq!(
+            (tied.component.as_str(), tied.also),
+            ("a", vec!["b".to_owned()])
+        );
         assert!(m.is_ignored("Cargo.lock") && m.is_ignored("web/node_modules/x/y.js"));
         assert!(!m.is_ignored("src/app.rs"));
         for test in [

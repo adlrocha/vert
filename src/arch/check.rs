@@ -165,6 +165,16 @@ impl CheckReport {
         self.violations.is_empty() && (!strict || self.drift.is_empty())
     }
 
+    /// Records that `skipped` files were left out past `--arch-max-files`.
+    /// An owned item may be in one of them, so missing owned items are not
+    /// reported then.
+    pub fn truncated(&mut self, skipped: usize) {
+        self.skipped_files = skipped;
+        if skipped > 0 {
+            self.drift.retain(|d| d.kind != DriftKind::MissingOwned);
+        }
+    }
+
     /// The violations of boundary `id`.
     pub fn violations_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Violation> + 'a {
         self.violations.iter().filter(move |v| v.rule == id)
@@ -175,8 +185,9 @@ impl CheckReport {
 /// inside it. A pattern matches the import itself and any import that
 /// continues it after a `::` or `/`, so `std::fs` matches `std::fs` and
 /// `std::fs::File` (not `std::fsx`), `net/http` matches `net/http/httptest`,
-/// and `fs` matches `fs/promises`. Node's `node:` prefix is ignored on
-/// both sides, so `node:fs` and `fs` are the same.
+/// and `fs` matches `fs/promises`. Node's `node:` prefix and Rust's
+/// leading `::` are ignored on both sides, so `node:fs` and `fs` are the
+/// same, as are `::std::fs` and `std::fs`.
 ///
 /// ```
 /// use vert::arch::check::import_matches;
@@ -189,10 +200,9 @@ impl CheckReport {
 #[must_use]
 pub fn import_matches(pattern: &str, import: &str) -> bool {
     let strip = |s: &str| {
-        s.trim()
-            .strip_prefix("node:")
-            .unwrap_or(s.trim())
-            .to_owned()
+        let s = s.trim();
+        let s = s.strip_prefix("node:").unwrap_or(s);
+        s.strip_prefix("::").unwrap_or(s).to_owned()
     };
     let (pattern, import) = (strip(pattern), strip(import));
     if pattern.is_empty() {
@@ -555,6 +565,30 @@ pub fn scan(repo: &ast::Repo, files: &[String]) -> Vec<(String, FileFacts)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_scan_reports_no_missing_owned_items() {
+        let drift = |kind| Drift {
+            kind,
+            path: None,
+            line: None,
+            from: None,
+            to: None,
+            detail: String::new(),
+        };
+        let mut report = CheckReport {
+            drift: vec![
+                drift(DriftKind::MissingOwned),
+                drift(DriftKind::UnmappedFile),
+            ],
+            ..CheckReport::default()
+        };
+        report.truncated(0);
+        assert_eq!(report.drift.len(), 2);
+        report.truncated(3);
+        assert_eq!(report.skipped_files, 3);
+        assert_eq!(report.drift, [drift(DriftKind::UnmappedFile)]);
+    }
     use crate::ast::{Import, SymbolKind};
 
     const MODEL: &str = r#"
@@ -566,9 +600,9 @@ allow_components = ["ui"]
 [components.ui]
 paths = ["src/ui/**"]
 [components.jobs]
-paths = ["src/jobs.rs"]
+paths = ["src/job?.rs"]
 [components.lib]
-paths = ["src/lib.rs", "src/j*.rs"]
+paths = ["src/lib.rs", "src/jo?s.rs"]
 [[boundaries]]
 id = "no-io-in-app"
 from = "app"

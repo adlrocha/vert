@@ -75,22 +75,46 @@ fn read_manifest(root: &Path, dir: &str) -> Option<toml::Table> {
 }
 
 /// The directories a workspace `members` entry names: itself, or each
-/// directory of a trailing `/*`.
+/// directory its glob (`crates/*`, `crates/foo-*`, `crates/**`) matches
+/// that holds a `Cargo.toml`.
 fn expand_member(root: &Path, member: &str) -> Vec<String> {
+    const MAX_DEPTH: usize = 4;
     let member = member.trim_end_matches('/');
-    let Some(base) = member.strip_suffix("/*") else {
+    let is_glob = |s: &str| s.contains(['*', '?', '[', '{']);
+    if !is_glob(member) {
         return vec![member.to_owned()];
+    }
+    let Ok(glob) = globset::GlobBuilder::new(member)
+        .literal_separator(true)
+        .build()
+        .map(|g| g.compile_matcher())
+    else {
+        return Vec::new();
     };
-    let mut dirs: Vec<String> = std::fs::read_dir(root.join(base))
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .map(|name| join(base, &name))
-                .collect()
-        })
-        .unwrap_or_default();
+    let base: Vec<&str> = member.split('/').take_while(|s| !is_glob(s)).collect();
+    let base = base.join("/");
+    let mut dirs = Vec::new();
+    let mut queue = vec![(base, 0)];
+    while let Some((dir, depth)) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = join(&dir, &name);
+            if glob.is_match(&path) && root.join(&path).join("Cargo.toml").is_file() {
+                dirs.push(path.clone());
+            }
+            if depth + 1 < MAX_DEPTH && !name.starts_with('.') && name != "target" {
+                queue.push((path, depth + 1));
+            }
+        }
+    }
     dirs.sort();
     dirs
 }
@@ -207,6 +231,7 @@ pub(super) fn facts(repo: &Repo, path: &str, source: &str) -> FileFacts {
         repo,
         source,
         place: &place,
+        inline: Vec::new(),
         imports: Vec::new(),
         tests: Vec::new(),
     };
@@ -226,13 +251,24 @@ struct Walk<'a> {
     repo: &'a Repo,
     source: &'a str,
     place: &'a Place,
+    /// The inline `mod name { … }` blocks the walk is inside, outermost
+    /// first: `self::` and `super::` are relative to the innermost.
+    inline: Vec<String>,
     imports: Vec<Import>,
     tests: Vec<String>,
 }
 
 impl Walk<'_> {
     fn push(&mut self, raw: String, node: Node<'_>, in_test: bool) {
-        let resolved = self.place.resolve(self.repo, &raw);
+        let resolved = if self.inline.is_empty() {
+            self.place.resolve(self.repo, &raw)
+        } else {
+            Place {
+                base: self.place.base.clone(),
+                mods: [&self.place.mods[..], &self.inline[..]].concat(),
+            }
+            .resolve(self.repo, &raw)
+        };
         self.imports.push(Import {
             raw,
             resolved,
@@ -242,6 +278,11 @@ impl Walk<'_> {
     }
 
     fn visit(&mut self, node: Node<'_>, in_test: bool) {
+        // An item under `#[cfg(test)]` (or `#[cfg(all(test, …))]`) is
+        // test code, whatever kind of item it is.
+        let item = node.kind().ends_with("_item") || node.kind().ends_with("_declaration");
+        let in_test =
+            in_test || (item && attributes(node, self.source).iter().any(|a| is_cfg_test(a)));
         match node.kind() {
             "use_declaration" => {
                 if let Some(arg) = node.child_by_field_name("argument") {
@@ -261,12 +302,17 @@ impl Walk<'_> {
             }
             "attribute_item" | "inner_attribute_item" | "macro_invocation" => return,
             "mod_item" => {
-                let test = in_test
-                    || attributes(node, self.source)
-                        .iter()
-                        .any(|a| a == "cfg(test)");
+                let test = in_test;
                 match node.child_by_field_name("body") {
-                    Some(body) => self.visit(body, test),
+                    Some(body) => {
+                        let name = node
+                            .child_by_field_name("name")
+                            .map(|n| text(n, self.source).to_owned())
+                            .unwrap_or_default();
+                        self.inline.push(name);
+                        self.visit(body, test);
+                        self.inline.pop();
+                    }
                     None => {
                         if let Some(name) = node.child_by_field_name("name") {
                             let raw = format!("self::{}", text(name, self.source));
@@ -302,11 +348,24 @@ impl Walk<'_> {
     }
 }
 
-/// A path's text without whitespace, cut before generics.
+/// A path's text without whitespace, cut before generics, and without a
+/// leading `::` (`::std::fs` is `std::fs`).
 fn compact(s: &str) -> String {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     let cut = s.find('<').map_or(s.as_str(), |i| &s[..i]);
-    cut.trim_end_matches("::").to_owned()
+    cut.trim_start_matches("::")
+        .trim_end_matches("::")
+        .to_owned()
+}
+
+/// Whether an attribute (without `#[` and `]`) makes what follows test
+/// code: a `cfg` naming `test`, not under `not(…)`.
+fn is_cfg_test(attr: &str) -> bool {
+    attr.starts_with("cfg(")
+        && !attr.contains("not(test")
+        && attr
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|token| token == "test")
 }
 
 /// `prefix` and `path` joined with `::`.
@@ -519,6 +578,41 @@ mod tests {
     }
 
     #[test]
+    fn leading_colons_inline_modules_and_cfg_test_items() {
+        let (_d, repo) = repo(&[
+            ("Cargo.toml", MANIFEST),
+            ("src/lib.rs", ""),
+            ("src/jobs.rs", ""),
+            ("src/app/mod.rs", ""),
+            ("src/app/y.rs", ""),
+        ]);
+        let source = "use ::std::fs;\nfn f() { ::std::process::exit(1); }\nmod m {\n    use super::super::jobs::run;\n    use super::y;\n}\n#[cfg(test)]\nuse std::net;\n#[cfg(all(test, unix))]\nfn g() { std::env::var(\"x\"); }\n#[cfg(not(test))]\nuse std::thread;\n#[cfg(feature = \"testing\")]\nuse std::time;\n";
+        let facts = repo.facts("src/app/mod.rs", source);
+        let got: Vec<_> = facts
+            .imports
+            .iter()
+            .map(|i| (i.raw.as_str(), i.resolved.as_deref(), i.in_test))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("std::fs", None, false),
+                ("std::process::exit", None, false),
+                ("super::super::jobs::run", Some("src/jobs.rs"), false),
+                ("super::y", Some("src/app/y.rs"), false),
+                ("std::net", None, true),
+                ("std::env::var", None, true),
+                ("std::thread", None, false),
+                ("std::time", None, false),
+            ]
+        );
+        assert!(is_cfg_test("cfg(test)"));
+        assert!(!is_cfg_test("cfg(not(test))"));
+        assert!(!is_cfg_test("cfg(feature=\"testing\")"));
+        assert!(!is_cfg_test("derive(Test)"));
+    }
+
+    #[test]
     fn inline_paths_count_and_test_modules_are_marked() {
         let (_d, repo) = repo(&[
             ("Cargo.toml", MANIFEST),
@@ -639,7 +733,7 @@ impl Agent for Config {}
         let (_d, repo) = repo(&[
             (
                 "Cargo.toml",
-                "[workspace]\nmembers = [\"crates/*\", \"tool\"]\n[workspace.dependencies]\nureq = \"3\"\n",
+                "[workspace]\nmembers = [\"crates/c*\", \"crates/w*\", \"tool\"]\n[workspace.dependencies]\nureq = \"3\"\n",
             ),
             (
                 "crates/core-lib/Cargo.toml",

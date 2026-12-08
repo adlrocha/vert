@@ -534,7 +534,11 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   must not use. An import pattern matches the import itself and anything
   inside it after a `::` or `/`: `std::fs` matches `std::fs::File` but not
   `std::fsx`, `net/http` matches `net/http/httptest`, and `fs` matches
-  `fs/promises` and `node:fs`. Test code (`tests/`, `tests.rs`, `*_test.go`,
+  `fs/promises` and `node:fs`. Imports are matched as written (a leading
+  `::` aside), so an alias (`use git2 as g`) or a path through a module
+  brought in earlier (`use crate::explain::agent; agent::run()`) is not
+  caught: to keep a component out of another component, name it in
+  `forbid_components`, which follows where imports resolve. Test code (`tests/`, `tests.rs`, `*_test.go`,
   `*.test.*`, `*.spec.*`, `__tests__/`, and Rust `#[cfg(test)]` modules) is
   skipped unless the boundary sets `include_tests = true`.
 - **Drift** is where the code has moved away from the model without
@@ -564,7 +568,7 @@ import. It never needs the network.
 | `--working` | Only uncommitted changes, like `--diff` without BASE |
 | `--json` | The report as JSON, for coding agents and CI |
 | `--strict` | Fail on drift too |
-| `--cached` | Use the model vert cached for this repository instead of `.vert/arch.toml` |
+| `--cached` | Use the model `vert arch init --cache` kept for this repository instead of `.vert/arch.toml` |
 
 **`vert arch init`** writes `.vert/arch.toml`. It infers components from
 the files (the top-level modules, split further while one of them holds
@@ -578,6 +582,9 @@ boundaries the code already breaks are dropped, and files the answer left
 out keep their inferred component. `--scan-only` writes the inferred
 components alone, without an agent, and works offline. It refuses to
 replace an existing file without `--force`, and never commits it.
+With `--cache` it keeps the model in vert's cache (`$XDG_CACHE_HOME/vert/arch`,
+readable only by you) instead, so nothing in the repository changes, and
+`vert check --cached` reads it.
 
 **`vert arch status`** lists the components with their file counts, the
 dependencies between them, and what a check finds (`--json` for a

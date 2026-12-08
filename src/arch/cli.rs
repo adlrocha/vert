@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -48,10 +48,19 @@ pub fn execute(config: &Config, out: &mut dyn Write) -> Option<Result<bool, Stri
     Some(match &config.open {
         Some(Open::Check(args)) => check(config, args, out),
         Some(Open::Arch {
-            command: ArchCommand::Init {
-                force, scan_only, ..
-            },
-        }) => init(config, *force, *scan_only, out),
+            command:
+                ArchCommand::Init {
+                    force,
+                    scan_only,
+                    cache,
+                    ..
+                },
+        }) => init(
+            config,
+            &config.arch_settings(),
+            (*force, *scan_only, *cache),
+            out,
+        ),
         Some(Open::Arch {
             command: ArchCommand::Status { json, .. },
         }) => status(config, *json, out),
@@ -85,8 +94,9 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
     let (repo, root) = open(config)?;
     let settings = config.arch_settings();
     let (model, source) = if args.cached {
-        let model = super::cached(&settings, repo.commondir())
-            .ok_or("no cached model for this repository: open the Arch tab (5) in vert, or run `vert arch init`")?;
+        let model = super::cached(&settings, repo.commondir()).ok_or(
+            "no cached model for this repository: run `vert arch init --cache` to make one",
+        )?;
         (model, Source::Cached)
     } else {
         let model = super::committed(&root)
@@ -105,7 +115,7 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
         (None, false) => {
             let (paths, skipped) = super::check::list_files(&root, settings.max_files);
             let mut report = checker.check(&facts, &super::check::scan(&facts, &paths), true);
-            report.skipped_files = skipped;
+            report.truncated(skipped);
             (report, "whole repository".to_owned())
         }
         (Some(""), _) | (None, true) => {
@@ -266,18 +276,17 @@ pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -
 
 fn init(
     config: &Config,
-    force: bool,
-    scan_only: bool,
+    settings: &Settings,
+    (force, scan_only, cache): (bool, bool, bool),
     out: &mut dyn Write,
 ) -> Result<bool, String> {
-    let (_repo, root) = open(config)?;
+    let (repo, root) = open(config)?;
     let target = root.join(MODEL_PATH);
-    if target.exists() && !force {
+    if !cache && target.exists() && !force {
         return Err(format!(
             "{MODEL_PATH} already exists; pass --force to replace it"
         ));
     }
-    let settings = config.arch_settings();
     let facts = ast::Repo::new(&root);
     let (paths, _) = super::check::list_files(&root, settings.max_files);
     let files = super::check::scan(&facts, &paths);
@@ -303,35 +312,43 @@ fn init(
         groups.stop_all();
         refined?
     };
-    write_model(&target, &model.to_toml())?;
+    let place = if cache {
+        let store = settings
+            .cache
+            .as_ref()
+            .ok_or("vert has no cache directory to keep the model in")?;
+        store
+            .put(
+                &super::cache::fingerprint(repo.commondir()),
+                &model.to_toml(),
+            )
+            .map_err(|e| format!("can't write the cached model: {e}"))?;
+        "Cached the model for this repository (`vert check --cached` uses it)".to_owned()
+    } else {
+        super::write(&root, &model)?;
+        format!("Wrote {MODEL_PATH}")
+    };
     let report = Checker::new(&model)
         .map(|c| c.check(&facts, &files, true))
         .map_err(|e| e.to_string())?;
     emit(
         out,
         &format!(
-            "Wrote {MODEL_PATH}: {}, {}, {}, {}, {}.\n{}Review it, commit it, and run `vert check`.\n",
+            "{place}: {}, {}, {}, {}, {}.\n{}{}\n",
             plural(model.components.len(), "component"),
             plural(model.flows.len(), "flow"),
             plural(model.boundaries.len(), "boundary"),
             plural(model.invariants.len(), "invariant"),
             plural(model.decisions.len(), "decision"),
             render(&report, Source::Committed, "whole repository", false),
+            if cache {
+                "Run `vert check --cached` to check against it."
+            } else {
+                "Review it, commit it, and run `vert check`."
+            },
         ),
     )?;
     Ok(true)
-}
-
-/// Writes the model to `path`, creating `.vert`, with a header naming
-/// what reads it.
-fn write_model(path: &Path, toml: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    }
-    let text = format!(
-        "# The architecture of this repository, checked by `vert check`\n# (https://github.com/adlrocha/vert). Edit freely.\n\n{toml}"
-    );
-    std::fs::write(path, text).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
 /// One component in `vert arch status --json`.
@@ -412,7 +429,7 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         languages(report),
     );
     if analysis.source == Source::Scan {
-        s.push_str("No model yet: run `vert arch init` to write one, or open the Arch tab (5).\n");
+        s.push_str("No model yet: run `vert arch init` to write one.\n");
     }
     emit(out, &s)?;
     Ok(true)
@@ -552,6 +569,46 @@ reason = "App stays pure"
         let outside = tempfile::tempdir().expect("tempdir");
         let config = Config::parse_from(["vert", "check", &outside.path().display().to_string()]);
         assert!(execute(&config, &mut Vec::new()).expect("check").is_err());
+    }
+
+    #[test]
+    fn init_can_keep_the_model_in_the_cache() {
+        let t = TestRepo::new();
+        t.write("src/lib.rs", "pub fn f() {}\n");
+        t.write("src/app.rs", "pub fn g() {}\n");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = Settings {
+            cache: Some(super::super::cache::ArchCache::new(dir.path().join("arch"))),
+            max_files: 100,
+            depth: 1,
+        };
+        let line = [
+            "vert",
+            "arch",
+            "init",
+            &t.path().display().to_string(),
+            "--scan-only",
+            "--cache",
+        ];
+        let config = Config::parse_from(line);
+        let mut out = Vec::new();
+        let ok = init(&config, &settings, (false, true, true), &mut out);
+        let text = String::from_utf8(out).expect("utf8");
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(text.contains("Cached the model"), "{text}");
+        assert!(text.contains("vert check --cached"), "{text}");
+        assert!(
+            !t.path().join(MODEL_PATH).exists(),
+            "the repository is untouched"
+        );
+        let repo = crate::git::open(t.path()).expect("repo");
+        assert!(super::super::cached(&settings, repo.commondir()).is_some());
+        let none = Settings {
+            cache: None,
+            ..settings
+        };
+        let refused = init(&config, &none, (false, true, true), &mut Vec::new());
+        assert!(refused.is_err_and(|e| e.contains("no cache directory")));
     }
 
     #[test]

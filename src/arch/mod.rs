@@ -14,7 +14,7 @@ pub mod check;
 pub mod cli;
 pub mod model;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use self::cache::ArchCache;
 use self::check::{CheckReport, Checker};
@@ -96,6 +96,33 @@ pub fn load(
     Ok(cached(settings, git_dir).map(|m| (m, Source::Cached)))
 }
 
+/// Writes `model` to `.vert/arch.toml` under `root`, with a header saying
+/// what the file is, creating `.vert` when needed. Returns where it went.
+/// A `.vert` or `.vert/arch.toml` that is a symbolic link is refused, so a
+/// repository can't make vert write outside it.
+///
+/// # Errors
+/// A message when the directory or file can't be written, or is a link.
+pub fn write(root: &Path, model: &ArchModel) -> Result<PathBuf, String> {
+    let path = root.join(MODEL_PATH);
+    let dir = path.parent().unwrap_or(root);
+    for p in [dir, path.as_path()] {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "{} is a symbolic link; vert won't write through it",
+                p.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let text = format!(
+        "# The architecture of this repository, checked by `vert check`\n# (https://github.com/adlrocha/vert). Edit freely.\n\n{}",
+        model.to_toml()
+    );
+    std::fs::write(&path, text).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// A whole repository read and checked against a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Analysis {
@@ -125,7 +152,7 @@ pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analy
     let mut report = Checker::new(&model)
         .map(|c| c.check(&repo, &files, true))
         .map_err(|e| e.to_string())?;
-    report.skipped_files = skipped;
+    report.truncated(skipped);
     Ok(Analysis {
         model,
         source,
@@ -138,6 +165,23 @@ pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analy
 mod tests {
     use super::*;
     use crate::git::testutil::TestRepo;
+
+    #[test]
+    fn writes_the_model_but_never_through_a_link() {
+        let t = TestRepo::new();
+        let path = write(t.path(), &ArchModel::default()).expect("written");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with("# The architecture of this repository"));
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().expect("tempdir");
+            std::fs::remove_dir_all(t.path().join(".vert")).expect("rm");
+            std::os::unix::fs::symlink(elsewhere.path(), t.path().join(".vert")).expect("link");
+            let refused = write(t.path(), &ArchModel::default());
+            assert!(refused.is_err_and(|e| e.contains("symbolic link")));
+            assert!(!elsewhere.path().join("arch.toml").exists());
+        }
+    }
 
     fn settings(dir: &Path) -> Settings {
         Settings {

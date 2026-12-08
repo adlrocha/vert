@@ -490,6 +490,15 @@ fn cover(
     }
 }
 
+/// Whether `path` is a plain repository-relative path: not absolute and
+/// never climbing out with `..`.
+fn inside(path: &str) -> bool {
+    !path.starts_with('/')
+        && !path.contains('\\')
+        && !std::path::Path::new(path).has_root()
+        && path.split('/').all(|part| part != "..")
+}
+
 /// The answer's flows, boundaries, invariants and decisions, with
 /// references to unknown components and files dropped.
 fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel) {
@@ -541,7 +550,7 @@ fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel
                 .verified_by
                 .iter()
                 .map(|f| f.trim().to_owned())
-                .filter(|f| repo.is_file(f))
+                .filter(|f| inside(f) && repo.is_file(f))
                 .collect(),
         })
         .collect();
@@ -821,7 +830,7 @@ mod tests {
     {"id": "empty", "from": "ui-layer"},
     {"id": "orphan", "from": "ghost", "forbid_imports": ["x"]}
   ],
-  "invariants": [{"id": "i", "scope": ["ui-layer", "ghost"], "rule": "draws only", "verified_by": ["src/ui/feed.rs", "src/missing.rs"]}, {"id": "blank", "rule": " "}],
+  "invariants": [{"id": "i", "scope": ["ui-layer", "ghost"], "rule": "draws only", "verified_by": ["src/ui/feed.rs", "src/missing.rs", "/etc/passwd", "../outside/x.rs", "src/../src/ui/feed.rs"]}, {"id": "blank", "rule": " "}],
   "decisions": [{"id": "d", "summary": "ANSI"}, {"id": "d", "summary": "again"}, {"id": "x", "summary": ""}]
 }"#;
         let model = from_agent(answer, &skel, &repo, &files).expect("model");

@@ -165,7 +165,7 @@ pub struct Config {
     pub no_fix_commit: bool,
 
     /// Most files an architecture check of the whole repository reads
-    /// (`vert check`, `vert arch`, the Arch tab); the rest are left out.
+    /// (`vert check`, `vert arch`); the rest are left out.
     #[arg(long, global = true, default_value_t = 20_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_files: u32,
 }
@@ -247,6 +247,11 @@ pub enum ArchCommand {
         /// (works offline).
         #[arg(long)]
         scan_only: bool,
+        /// Keep the model in vert's cache instead of writing
+        /// `.vert/arch.toml`: nothing in the repository changes, and
+        /// `vert check --cached` reads it.
+        #[arg(long, conflicts_with = "force")]
+        cache: bool,
     },
     /// Summarise the components, the dependencies between them, and what
     /// a check finds.
@@ -831,7 +836,8 @@ mod tests {
                 command: ArchCommand::Init {
                     path: Some(PathBuf::from("repo")),
                     force: false,
-                    scan_only: true
+                    scan_only: true,
+                    cache: false,
                 }
             })
         );

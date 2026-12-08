@@ -25,26 +25,66 @@ const EXTENSIONS: [&str; 8] = [
 /// Calls that declare tests.
 const TEST_CALLS: [&str; 3] = ["test", "it", "describe"];
 
-/// What vert reads from a `tsconfig.json`.
+/// What vert reads from a `tsconfig.json`, with what it `extends`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsConfig {
-    /// The directory it is in.
-    dir: String,
     /// `compilerOptions.baseUrl`, repository-relative.
     base_url: Option<String>,
-    /// `compilerOptions.paths`: each pattern with its targets.
+    /// `compilerOptions.paths`: each pattern with its targets, already
+    /// repository-relative (against the `baseUrl` in effect, else the
+    /// directory of the file that defines them).
     paths: Vec<(String, Vec<String>)>,
 }
 
+/// Most `extends` links followed from one `tsconfig.json`.
+const MAX_EXTENDS: usize = 8;
+
 impl TsConfig {
-    /// Reads the `tsconfig.json` text of directory `dir`.
-    fn parse(dir: &str, text: &str) -> Option<Self> {
-        let json: serde_json::Value = serde_json::from_str(&strip_jsonc(text)).ok()?;
+    /// Reads the config file `file`, following relative `extends` (a
+    /// string or a list, later entries winning) at most `depth` deep.
+    fn load(repo: &Repo, file: &str, depth: usize) -> Option<Self> {
+        let json: serde_json::Value = serde_json::from_str(&strip_jsonc(&repo.read(file)?)).ok()?;
+        let dir = parent(file);
+        let mut inherited = Self {
+            base_url: None,
+            paths: Vec::new(),
+        };
+        let extends: Vec<&str> = match json.get("extends") {
+            Some(serde_json::Value::String(s)) => vec![s.as_str()],
+            Some(serde_json::Value::Array(list)) => {
+                list.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        for base in extends.into_iter().filter(|b| b.starts_with('.')) {
+            let Some(target) = normalize(&join(dir, base)) else {
+                continue;
+            };
+            let json = std::path::Path::new(&target)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let target = if json || repo.is_file(&target) {
+                target
+            } else {
+                format!("{target}.json")
+            };
+            if let Some(parent) = depth
+                .checked_sub(1)
+                .and_then(|d| Self::load(repo, &target, d))
+            {
+                inherited.base_url = parent.base_url.or(inherited.base_url);
+                if !parent.paths.is_empty() {
+                    inherited.paths = parent.paths;
+                }
+            }
+        }
         let options = json.get("compilerOptions");
         let base_url = options
             .and_then(|o| o.get("baseUrl"))
             .and_then(serde_json::Value::as_str)
-            .and_then(|b| normalize(&join(dir, b)));
+            .and_then(|b| normalize(&join(dir, b)))
+            .or(inherited.base_url);
+        let anchor = base_url.clone().unwrap_or_else(|| dir.to_owned());
         let paths = options
             .and_then(|o| o.get("paths"))
             .and_then(serde_json::Value::as_object)
@@ -55,7 +95,8 @@ impl TsConfig {
                             .as_array()
                             .map(|t| {
                                 t.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(|t| join(&anchor, t))
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -63,17 +104,12 @@ impl TsConfig {
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        Some(Self {
-            dir: dir.to_owned(),
-            base_url,
-            paths,
-        })
+            .unwrap_or(inherited.paths);
+        Some(Self { base_url, paths })
     }
 
     /// The paths a bare specifier maps to, most specific pattern first.
     fn candidates(&self, spec: &str) -> Vec<String> {
-        let base = self.base_url.clone().unwrap_or_else(|| self.dir.clone());
         let mut out = Vec::new();
         let mut patterns: Vec<&(String, Vec<String>)> = self.paths.iter().collect();
         patterns.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
@@ -89,7 +125,7 @@ impl TsConfig {
                 out.extend(
                     targets
                         .iter()
-                        .filter_map(|t| normalize(&join(&base, &t.replace('*', &star)))),
+                        .filter_map(|t| normalize(&t.replace('*', &star))),
                 );
             }
         }
@@ -157,9 +193,7 @@ impl Repo {
         if let Some(known) = self.tsconfigs.borrow().get(dir) {
             return known.clone();
         }
-        let here = self
-            .read(&join(dir, "tsconfig.json"))
-            .and_then(|t| TsConfig::parse(dir, &t));
+        let here = TsConfig::load(self, &join(dir, "tsconfig.json"), MAX_EXTENDS);
         let found = match here {
             Some(config) => Some(config),
             None if dir.is_empty() => None,
@@ -210,9 +244,13 @@ pub(super) fn facts(repo: &Repo, path: &str, source: &str) -> FileFacts {
         language: Some(Language::TypeScript),
         ..FileFacts::default()
     };
-    let jsx = Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx"));
+    // TSX reads plain JavaScript and JSX alike; only `.ts` files, where
+    // `<T>x` is a cast, need the TypeScript grammar.
+    let jsx = !Path::new(path).extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("ts")
+            || e.eq_ignore_ascii_case("mts")
+            || e.eq_ignore_ascii_case("cts")
+    });
     let grammar = if jsx {
         tree_sitter_typescript::LANGUAGE_TSX
     } else {
@@ -429,8 +467,31 @@ mod tests {
             raws(&facts),
             [("../lib/a", Some("lib/a.js")), ("lib/a", None)]
         );
-        let broken = TsConfig::parse("", "{ not json");
-        assert_eq!(broken, None);
+        assert_eq!(TsConfig::load(&repo, "tsconfig.json", MAX_EXTENDS), None);
+    }
+
+    #[test]
+    fn follows_extends_and_reads_jsx_in_js_files() {
+        let (_d, repo) = repo(&[
+            (
+                "tsconfig.base.json",
+                "{\"compilerOptions\": {\"baseUrl\": \"packages\", \"paths\": {\"@db/*\": [\"db/*\"]}}}",
+            ),
+            ("web/tsconfig.json", "{\"extends\": \"../tsconfig.base\"}"),
+            (
+                "loop/tsconfig.json",
+                "{\"extends\": [\"./tsconfig.json\", \"lib-config\"]}",
+            ),
+            ("packages/db/query.ts", ""),
+        ]);
+        let facts = repo.facts(
+            "web/ui/app.js",
+            "const C = () => <div>{x}</div>;\nimport { q } from '@db/query';\n",
+        );
+        assert_eq!(raws(&facts), [("@db/query", Some("packages/db/query.ts"))]);
+        // A config that extends itself stops after a few links.
+        let looping = repo.facts("loop/a.ts", "import a from '@db/query';\n");
+        assert_eq!(raws(&looping), [("@db/query", None)]);
     }
 
     #[test]
