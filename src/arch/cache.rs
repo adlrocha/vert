@@ -41,7 +41,7 @@ impl ArchCache {
     /// The I/O error when the directory or file can't be written.
     pub fn put(&self, fingerprint: &str, model: &str) -> std::io::Result<()> {
         private_dir(&self.dir)?;
-        write_atomic(&self.path(fingerprint), model)
+        write_atomic(&self.path(fingerprint), model, 0o600)
     }
 }
 
@@ -56,13 +56,17 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Writes through a temporary file readable by its owner only, so a reader
 /// never sees half a model.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Writes `text` to `path` through a temporary file beside it, created
+/// with permissions `mode` (on Unix), then renamed over `path`.
+pub(super) fn write_atomic(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
     options.open(&tmp)?.write_all(text.as_bytes())?;
     std::fs::rename(&tmp, path)
 }

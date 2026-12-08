@@ -45,11 +45,13 @@ role = "origin detection, tokens, open pull requests and their diffs"
 paths = ["src/arch/**"]
 role = "The architecture model (.vert/arch.toml), its deterministic check, bootstrap and cache, and vert check / vert arch"
 owns = ["ArchModel", "Checker"]
+allow_components = ["ast", "config", "explain", "git", "support"]
 
 [components.ast]
 paths = ["src/ast/**"]
 role = "Imports, exports and tests of Rust, TypeScript and Go files, read with compiled-in tree-sitter grammars"
 owns = ["FileFacts", "Repo"]
+allow_components = ["git"]
 
 [components.config]
 paths = ["src/config.rs"]
@@ -89,8 +91,8 @@ summary = "f sends feedback to a confined agent; vert commits only its edits"
 
 [[flows]]
 id = "check-the-architecture"
-steps = ["config", "arch", "ast"]
-summary = "vert check reads files with tree-sitter and holds them to .vert/arch.toml"
+steps = ["config", "arch", "git", "ast"]
+summary = "vert check opens the repository (and, with --diff, both sides of a change), reads the files with tree-sitter and holds them to .vert/arch.toml"
 
 [[boundaries]]
 id = "no-io-in-app"

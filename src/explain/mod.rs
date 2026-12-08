@@ -464,8 +464,9 @@ pub(crate) fn snippet(text: &str) -> String {
     if text.is_empty() {
         return "it was empty".to_owned();
     }
-    let cut: String = text.chars().take(MAX).collect();
-    if cut.len() < text.len() {
+    // Agent text, shown in errors: never raw to the terminal.
+    let cut = crate::highlight::sanitize(&text.chars().take(MAX).collect::<String>());
+    if text.chars().nth(MAX).is_some() {
         format!("{cut}…")
     } else {
         cut

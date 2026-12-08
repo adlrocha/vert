@@ -124,7 +124,8 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
     let facts = ast::Repo::new(&root);
     let (report, scope) = match (args.diff.as_deref(), args.working) {
         (None, false) => {
-            let (paths, skipped) = super::check::list_files(&root, settings.max_files);
+            let (paths, skipped) =
+                super::check::list_files(&root, settings.max_files, checker.matcher());
             let mut report = checker.check(&facts, &super::check::scan(&facts, &paths), true);
             report.truncated(skipped);
             (report, "whole repository".to_owned())
@@ -299,7 +300,9 @@ fn init(
         ));
     }
     let facts = ast::Repo::new(&root);
-    let (paths, _) = super::check::list_files(&root, settings.max_files);
+    let ignoring = super::model::Matcher::new(&super::model::ArchModel::default())
+        .map_err(|e| e.to_string())?;
+    let (paths, skipped) = super::check::list_files(&root, settings.max_files, &ignoring);
     let files = super::check::scan(&facts, &paths);
     let skeleton = bootstrap::skeleton(&files, settings.depth);
     if skeleton.components.is_empty() {
@@ -339,9 +342,10 @@ fn init(
         super::write(&root, &model)?;
         format!("Wrote {MODEL_PATH}")
     };
-    let report = Checker::new(&model)
+    let mut report = Checker::new(&model)
         .map(|c| c.check(&facts, &files, true))
         .map_err(|e| e.to_string())?;
+    report.truncated(skipped);
     emit(
         out,
         &format!(
@@ -589,6 +593,45 @@ reason = "App stays pure"
         let outside = tempfile::tempdir().expect("tempdir");
         let config = Config::parse_from(["vert", "check", &outside.path().display().to_string()]);
         assert!(execute(&config, &mut Vec::new()).expect("check").is_err());
+    }
+
+    #[test]
+    fn init_says_when_it_left_files_out() {
+        let t = TestRepo::new();
+        t.write("src/lib.rs", "pub fn f() {}\n");
+        t.write("src/app.rs", "pub fn g() {}\n");
+        let settings = Settings {
+            cache: None,
+            max_files: 1,
+            depth: 1,
+        };
+        let line = [
+            "vert",
+            "arch",
+            "init",
+            &t.path().display().to_string(),
+            "--scan-only",
+        ];
+        let mut out = Vec::new();
+        let ok = init(
+            &Config::parse_from(line),
+            &settings,
+            (false, true, false),
+            &mut out,
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(
+            text.contains("1 file left out past --arch-max-files"),
+            "{text}"
+        );
+        assert!(t.path().join(MODEL_PATH).exists());
+        let dir = t.path().join(".vert");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["arch.toml"], "no temporary file left behind");
     }
 
     #[test]

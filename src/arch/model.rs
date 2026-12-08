@@ -260,13 +260,23 @@ struct RawDecision {
     summary: String,
 }
 
-/// Text from the model made safe to draw.
-fn clean(text: &str) -> String {
-    text.trim()
-        .lines()
+/// Text from the model or an agent made safe to draw, on one line:
+/// whitespace runs collapse to one space, control characters are replaced.
+pub(super) fn clean(text: &str) -> String {
+    text.split_whitespace()
         .map(crate::highlight::sanitize)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether glob `pattern` compiles and matches one of `paths`, the way a
+/// component's `paths` match.
+#[must_use]
+pub fn matches_any(pattern: &str, paths: &[&str]) -> bool {
+    glob(pattern).is_ok_and(|g| {
+        let m = g.compile_matcher();
+        paths.iter().any(|p| m.is_match(p))
+    })
 }
 
 impl ArchModel {

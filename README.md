@@ -501,7 +501,24 @@ paths = ["src/app.rs", "src/app/**"]
 role = "Pure state machine (Msg -> Vec<Effect>)"
 owns = ["App", "Msg", "Effect"]
 # Optional: any other dependency of app is drift.
-allow_components = ["ui", "git"]
+allow_components = ["ui", "git", "fix"]
+
+[components.ui]
+paths = ["src/ui/**"]
+role = "Draws the state"
+
+[components.jobs]
+paths = ["src/jobs.rs"]
+role = "Runs the I/O behind each Effect"
+
+[components.watch]
+paths = ["src/watch.rs"]
+
+[components.git]
+paths = ["src/git/**"]
+
+[components.fix]
+paths = ["src/fix.rs"]
 
 [[flows]]
 id = "change-to-screen"
@@ -571,7 +588,7 @@ import. It never needs the network.
 | `--diff [BASE]` | Check only what changed since BASE (from where it meets `HEAD`), uncommitted work included, and list the public items it added, removed or changed. Without BASE, only uncommitted changes. Give the path before it: `vert check ~/app --diff main` |
 | `--working` | Only uncommitted changes, like `--diff` without BASE |
 | `--json` | The report as JSON, for coding agents and CI |
-| `--strict` | Fail on drift too |
+| `--strict` | Fail on drift too, and when the check left files out past `--arch-max-files` |
 | `--cached` | Use the model `vert arch init --cache` kept for this repository instead of `.vert/arch.toml` |
 
 **`vert arch init`** writes `.vert/arch.toml`. It infers components from

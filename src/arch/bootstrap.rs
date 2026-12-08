@@ -346,15 +346,6 @@ struct RawDecision {
     summary: String,
 }
 
-/// Agent text made safe to keep and draw: one line, control characters
-/// replaced.
-fn clean(text: &str) -> String {
-    text.split_whitespace()
-        .map(crate::highlight::sanitize)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// A unique id from `text`: slugged, numbered when taken.
 fn unique(text: &str, taken: &mut BTreeSet<String>) -> String {
     let base = slug(text);
@@ -406,21 +397,6 @@ impl Names {
     }
 }
 
-/// Whether glob `pattern` compiles and matches one of `paths`.
-fn matches_any(pattern: &str, paths: &[&str]) -> bool {
-    let one = ArchModel {
-        components: BTreeMap::from([(
-            "x".to_owned(),
-            Component {
-                paths: vec![pattern.to_owned()],
-                ..Component::default()
-            },
-        )]),
-        ..ArchModel::default()
-    };
-    Matcher::new(&one).is_ok_and(|m| paths.iter().any(|f| m.component_of(f).is_some()))
-}
-
 /// The answer's components, with globs that match no file `skeleton`
 /// checks (ignored files don't count) dropped, and components left with
 /// none.
@@ -443,7 +419,7 @@ fn components(
             .paths
             .iter()
             .map(|p| p.trim().to_owned())
-            .filter(|p| matches_any(p, &paths))
+            .filter(|p| super::model::matches_any(p, &paths))
             .collect();
         if globs.is_empty() {
             continue;
@@ -452,7 +428,7 @@ fn components(
             names.take(&c.name),
             Component {
                 paths: globs,
-                role: clean(&c.role),
+                role: super::model::clean(&c.role),
                 owns: c
                     .owns
                     .iter()
@@ -486,13 +462,9 @@ fn cover(
             missing.entry(c).or_default().push(path.to_owned());
         }
     }
-    for (c, files) in missing {
-        let paths = skeleton
-            .components
-            .get(&c)
-            .map(|s| s.paths.clone())
-            .filter(|p| !p.is_empty())
-            .unwrap_or(files);
+    // Only the files left out: the skeleton's globs would claim files the
+    // answer already placed.
+    for (c, paths) in missing {
         model.components.insert(
             names.take(&c),
             Component {
@@ -524,7 +496,7 @@ fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel
         .map(|(f, steps)| Flow {
             id: unique(&f.id, &mut ids),
             steps,
-            summary: clean(&f.summary),
+            summary: super::model::clean(&f.summary),
         })
         .collect();
     let mut ids = BTreeSet::new();
@@ -545,7 +517,7 @@ fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel
                 from,
                 forbid_components,
                 forbid_imports,
-                reason: clean(&b.reason),
+                reason: super::model::clean(&b.reason),
                 include_tests: false,
             })
         })
@@ -558,7 +530,7 @@ fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel
         .map(|i| Invariant {
             id: unique(&i.id, &mut ids),
             scope: names.known_all(&i.scope),
-            rule: clean(&i.rule),
+            rule: super::model::clean(&i.rule),
             verified_by: i
                 .verified_by
                 .iter()
@@ -574,7 +546,7 @@ fn rules(raw: &RawAnswer, names: &Names, repo: &ast::Repo, model: &mut ArchModel
         .filter(|d| !d.summary.trim().is_empty())
         .map(|d| Decision {
             id: unique(&d.id, &mut ids),
-            summary: clean(&d.summary),
+            summary: super::model::clean(&d.summary),
         })
         .collect();
 }
@@ -832,6 +804,28 @@ mod tests {
         let checker = Checker::new(&model).expect("checker");
         let exported = checker.exported(&files);
         assert!(exported["app"].contains("Msg") && !exported["app"].contains("Ghost"));
+    }
+
+    #[test]
+    fn files_an_answer_left_out_get_only_themselves_back() {
+        let (_d, repo) = repo();
+        let files = files();
+        let skel = skeleton(&files, 1);
+        // `src/app.rs` goes to `state`; the rest of `app` is left out.
+        let answer = r#"{"components": [
+          {"name": "state", "paths": ["src/app.rs"]},
+          {"name": "ui", "paths": ["src/ui/**"]},
+          {"name": "jobs", "paths": ["src/jobs.rs"]},
+          {"name": "src", "paths": ["src/lib.rs", "src/main.rs"]}
+        ]}"#;
+        let model = from_agent(answer, &skel, &repo, &files).expect("model");
+        assert_eq!(model.components["app"].paths, ["src/app/explain.rs"]);
+        let report = Checker::new(&model)
+            .expect("checker")
+            .check(&repo, &files, false);
+        assert!(report.drift.is_empty(), "{:?}", report.drift);
+        let e = from_agent("\u{1b}[2Jnot json", &skel, &repo, &files).expect_err("no json");
+        assert!(!e.contains('\u{1b}'), "{e}");
     }
 
     #[test]

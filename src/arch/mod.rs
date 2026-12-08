@@ -119,7 +119,10 @@ pub fn write(root: &Path, model: &ArchModel) -> Result<PathBuf, String> {
         "# The architecture of this repository, checked by `vert check`\n# (https://github.com/adlrocha/vert). Edit freely.\n\n{}",
         model.to_toml()
     );
-    std::fs::write(&path, text).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    // A temporary file renamed over the old one: an interrupted write
+    // never leaves half a model.
+    cache::write_atomic(&path, &text, 0o644)
+        .map_err(|e| format!("can't write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -145,7 +148,12 @@ pub struct Analysis {
 pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analysis, String> {
     let loaded = load(root, git_dir, settings).map_err(|e| e.to_string())?;
     let repo = ast::Repo::new(root);
-    let (paths, skipped) = check::list_files(root, settings.max_files);
+    // Without a model, the default ignore list.
+    let ignoring = loaded
+        .as_ref()
+        .map_or_else(ArchModel::default, |(m, _)| m.clone());
+    let matcher = model::Matcher::new(&ignoring).map_err(|e| e.to_string())?;
+    let (paths, skipped) = check::list_files(root, settings.max_files, &matcher);
     let files = check::scan(&repo, &paths);
     let (model, source) =
         loaded.unwrap_or_else(|| (bootstrap::skeleton(&files, settings.depth), Source::Scan));

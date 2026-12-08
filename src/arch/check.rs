@@ -559,12 +559,13 @@ pub fn exported_names(facts: &FileFacts) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The files of the repository at `root`, as `/`-separated relative paths
-/// in name order: `.gitignore`d and hidden files left out, and at most
-/// `max` of those vert reads (Rust, TypeScript, JavaScript and Go); other
-/// files are listed but don't count. Returns the files and how many it
-/// reads were left out past `max`.
+/// in name order: `.gitignore`d and hidden files, and files `matcher`
+/// ignores (`ignore_paths`), left out, and at most `max` of those vert
+/// reads (Rust, TypeScript, JavaScript and Go); other files are listed but
+/// don't count. Returns the files and how many it reads were left out past
+/// `max`.
 #[must_use]
-pub fn list_files(root: &Path, max: usize) -> (Vec<String>, usize) {
+pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, usize) {
     let mut files: Vec<String> = ignore::WalkBuilder::new(root)
         .build()
         .filter_map(Result::ok)
@@ -576,6 +577,7 @@ pub fn list_files(root: &Path, max: usize) -> (Vec<String>, usize) {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         })
         .collect();
+    files.retain(|f| !matcher.is_ignored(f));
     files.sort();
     let mut read = 0;
     let mut skipped = 0;
@@ -604,13 +606,28 @@ pub fn scan(repo: &ast::Repo, files: &[String]) -> Vec<(String, FileFacts)> {
 mod tests {
     use super::*;
 
+    fn default_matcher() -> Matcher {
+        Matcher::new(&ArchModel::default()).expect("matcher")
+    }
+
+    #[test]
+    fn ignored_files_are_neither_read_nor_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("vendor")).expect("mkdir");
+        for f in ["vendor/a.go", "vendor/b.go", "x.d.ts", "main.go"] {
+            std::fs::write(dir.path().join(f), "x").expect("write");
+        }
+        let (files, skipped) = list_files(dir.path(), 1, &default_matcher());
+        assert_eq!((files, skipped), (vec!["main.go".to_owned()], 0));
+    }
+
     #[test]
     fn only_files_vert_reads_count_toward_the_cap() {
         let dir = tempfile::tempdir().expect("tempdir");
         for f in ["a.json", "b.rs", "c.json", "d.go", "e.ts", "f.md"] {
             std::fs::write(dir.path().join(f), "x").expect("write");
         }
-        let (files, skipped) = list_files(dir.path(), 2);
+        let (files, skipped) = list_files(dir.path(), 2, &default_matcher());
         assert_eq!(files, ["a.json", "b.rs", "c.json", "d.go", "f.md"]);
         assert_eq!(skipped, 1);
         let mut report = CheckReport::default();
@@ -900,10 +917,10 @@ verified_by = ["src/app.rs", "src/missing.rs"]
         t.write("src/a.rs", "");
         t.write("src/b.rs", "");
         t.write("target/x.rs", "");
-        let (files, skipped) = list_files(t.path(), 10);
+        let (files, skipped) = list_files(t.path(), 10, &default_matcher());
         assert_eq!(files, ["src/a.rs", "src/b.rs"]);
         assert_eq!(skipped, 0);
-        let (one, skipped) = list_files(t.path(), 1);
+        let (one, skipped) = list_files(t.path(), 1, &default_matcher());
         assert_eq!((one.len(), skipped), (1, 1));
     }
 }
