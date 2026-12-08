@@ -10,8 +10,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::explain::cache::{private_dir, write_atomic};
-
 /// A directory of bootstrapped models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchCache {
@@ -45,6 +43,28 @@ impl ArchCache {
         private_dir(&self.dir)?;
         write_atomic(&self.path(fingerprint), model)
     }
+}
+
+/// Creates `dir` readable by its owner only.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Writes through a temporary file readable by its owner only, so a reader
+/// never sees half a model.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&tmp)?.write_all(text.as_bytes())?;
+    std::fs::rename(&tmp, path)
 }
 
 /// A stable name for the repository whose git directory is `git_dir`

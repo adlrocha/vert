@@ -47,7 +47,7 @@ impl Cache {
 }
 
 /// Creates `dir` readable by its owner only.
-pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+fn private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -57,7 +57,7 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Writes through a temporary file readable by its owner only, so a reader
 /// never sees half an answer.
-pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
