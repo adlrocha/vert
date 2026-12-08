@@ -447,7 +447,7 @@ fn unexplained<'a>(files: &[FileDiff], covered: impl Iterator<Item = &'a Ref>) -
 
 /// The JSON object inside an agent's answer: the whole answer, the inside of
 /// a code fence, or the span from the first `{` to the last `}`.
-fn extract_json(answer: &str) -> Option<&str> {
+pub(crate) fn extract_json(answer: &str) -> Option<&str> {
     let trimmed = answer.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return Some(trimmed);
@@ -458,7 +458,7 @@ fn extract_json(answer: &str) -> Option<&str> {
 }
 
 /// The start of a long text, for error messages.
-fn snippet(text: &str) -> String {
+pub(crate) fn snippet(text: &str) -> String {
     const MAX: usize = 160;
     let text = text.trim();
     if text.is_empty() {

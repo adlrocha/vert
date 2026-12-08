@@ -7,6 +7,7 @@ pub mod commit;
 pub mod diff;
 pub mod feed;
 pub mod overlap;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 

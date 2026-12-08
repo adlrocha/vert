@@ -168,6 +168,29 @@ pub fn load(repo: &Repository, target: Target) -> Result<Vec<FileDiff>, GitError
     read_files(&make_diff(repo, target)?)
 }
 
+/// Loads everything that changed since commit `base`, uncommitted work
+/// included: `base`'s tree against the working tree, with rename detection.
+///
+/// # Errors
+/// Returns [`GitError`] if `base` can't be read or the diff can't be
+/// computed.
+pub fn load_since(repo: &Repository, base: git2::Oid) -> Result<Vec<FileDiff>, GitError> {
+    let tree = repo
+        .find_commit(base)
+        .and_then(|c| c.tree())
+        .ctx("read the base tree")?;
+    let mut opts = git2::DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true);
+    let mut diff = repo
+        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut opts))
+        .ctx("diff against the base")?;
+    diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))
+        .ctx("detect renames")?;
+    read_files(&diff)
+}
+
 /// Parses a unified diff (as `git diff` or GitHub produce it).
 ///
 /// ```

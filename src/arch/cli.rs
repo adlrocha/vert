@@ -1,0 +1,673 @@
+//! `vert check`, `vert arch init` and `vert arch status`: the architecture
+//! check without the terminal UI, for people, coding agents and CI.
+//!
+//! `vert check` exits 0 when the code holds to the model, 1 when it breaks
+//! a boundary (or drifts, with `--strict`), and 2 when the model or the
+//! repository can't be read. Nothing here needs the network, except the
+//! agent pass of `vert arch init` (skipped with `--scan-only`).
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::Serialize;
+
+use super::check::{ApiChangeKind, CheckReport, Checker, EdgeFact};
+use super::{MODEL_PATH, Settings, Source, bootstrap};
+use crate::ast;
+use crate::config::{ArchCommand, CheckArgs, Config, Open};
+use crate::explain::agent::Groups;
+use crate::git::{self, Target, versions::Versions};
+use crate::jobs::describe;
+
+/// Exit code for a check that found what it fails on.
+const FAILED: u8 = 1;
+/// Exit code for a model or repository that can't be read.
+const BROKEN: u8 = 2;
+
+/// Runs the subcommand `config` names, if it is one of these: `None`
+/// leaves the terminal UI to start.
+#[must_use]
+pub fn run(config: &Config) -> Option<ExitCode> {
+    let outcome = execute(config, &mut std::io::stdout())?;
+    Some(match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(FAILED),
+        Err(e) => {
+            eprintln!("vert: {e}");
+            ExitCode::from(BROKEN)
+        }
+    })
+}
+
+/// Runs the subcommand `config` names, writing to `out`: whether it
+/// passed, or why it couldn't run. `None` when `config` names none of
+/// these.
+pub fn execute(config: &Config, out: &mut dyn Write) -> Option<Result<bool, String>> {
+    Some(match &config.open {
+        Some(Open::Check(args)) => check(config, args, out),
+        Some(Open::Arch {
+            command: ArchCommand::Init {
+                force, scan_only, ..
+            },
+        }) => init(config, *force, *scan_only, out),
+        Some(Open::Arch {
+            command: ArchCommand::Status { json, .. },
+        }) => status(config, *json, out),
+        _ => return None,
+    })
+}
+
+/// The repository `config` points at: its working directory and git
+/// directory.
+fn open(config: &Config) -> Result<(git2::Repository, PathBuf), String> {
+    let repo = git::open(config.repo_path()).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    Ok((repo, root))
+}
+
+fn emit(out: &mut dyn Write, text: &str) -> Result<(), String> {
+    out.write_all(text.as_bytes())
+        .map_err(|e| format!("can't write the report: {e}"))
+}
+
+/// What `vert check --json` prints.
+#[derive(Debug, Serialize)]
+struct CheckOutput<'a> {
+    ok: bool,
+    model: &'a str,
+    scope: &'a str,
+    report: &'a CheckReport,
+}
+
+fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool, String> {
+    let (repo, root) = open(config)?;
+    let settings = config.arch_settings();
+    let (model, source) = if args.cached {
+        let model = super::cached(&settings, repo.commondir())
+            .ok_or("no cached model for this repository: open the Arch tab (5) in vert, or run `vert arch init`")?;
+        (model, Source::Cached)
+    } else {
+        let model = super::committed(&root)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "no {MODEL_PATH} in {}: run `vert arch init` to write one, or pass --cached",
+                    root.display()
+                )
+            })?;
+        (model, Source::Committed)
+    };
+    let checker = Checker::new(&model).map_err(|e| e.to_string())?;
+    let facts = ast::Repo::new(&root);
+    let (report, scope) = match (args.diff.as_deref(), args.working) {
+        (None, false) => {
+            let (paths, skipped) = super::check::list_files(&root, settings.max_files);
+            let mut report = checker.check(&facts, &super::check::scan(&facts, &paths), true);
+            report.skipped_files = skipped;
+            (report, "whole repository".to_owned())
+        }
+        (Some(""), _) | (None, true) => {
+            let files = git::diff::load(&repo, Target::WorkingTree).map_err(|e| describe(&e))?;
+            let sides =
+                Versions::of(&repo, Target::WorkingTree, Some(&root)).map_err(|e| describe(&e))?;
+            (
+                checker.check_change(&facts, &files, &sides).0,
+                "uncommitted changes".to_owned(),
+            )
+        }
+        (Some(base), _) => {
+            let since = merge_base(&repo, base)?;
+            let files = git::diff::load_since(&repo, since).map_err(|e| describe(&e))?;
+            let sides = Versions::since(&repo, since, &root);
+            (
+                checker.check_change(&facts, &files, &sides).0,
+                format!("changes since {base}"),
+            )
+        }
+    };
+    let ok = report.passes(args.strict);
+    if args.json {
+        let json = serde_json::to_string_pretty(&CheckOutput {
+            ok,
+            model: source.label(),
+            scope: &scope,
+            report: &report,
+        })
+        .map_err(|e| e.to_string())?;
+        emit(out, &format!("{json}\n"))?;
+    } else {
+        emit(out, &render(&report, source, &scope, args.strict))?;
+    }
+    Ok(ok)
+}
+
+/// Where `base` meets `HEAD`, or `base` itself when they share no history.
+fn merge_base(repo: &git2::Repository, base: &str) -> Result<git2::Oid, String> {
+    let commit = repo
+        .revparse_single(base)
+        .and_then(|o| o.peel_to_commit())
+        .map_err(|e| format!("can't find {base}: {}", e.message()))?;
+    let head = repo
+        .head()
+        .and_then(|h| h.peel_to_commit())
+        .map_err(|e| format!("can't read HEAD: {}", e.message()))?;
+    Ok(repo
+        .merge_base(commit.id(), head.id())
+        .unwrap_or_else(|_| commit.id()))
+}
+
+/// The languages counted, as `Rust 40, Go 3`.
+fn languages(report: &CheckReport) -> String {
+    let mut parts: Vec<String> = report
+        .languages
+        .iter()
+        .map(|(l, n)| format!("{l} {n}"))
+        .collect();
+    if report.unsupported_files > 0 {
+        parts.push(format!("{} other", report.unsupported_files));
+    }
+    parts.join(", ")
+}
+
+/// `n` and `word`, with an `s` unless `n` is 1.
+fn plural(n: usize, word: &str) -> String {
+    match (n, word.strip_suffix('y')) {
+        (1, _) => format!("{n} {word}"),
+        (_, Some(stem)) => format!("{n} {stem}ies"),
+        _ => format!("{n} {word}s"),
+    }
+}
+
+/// A report for people.
+#[must_use]
+pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
+    let mut s = format!(
+        "vert check · {} · {scope} · {}\n",
+        source.label(),
+        languages(report)
+    );
+    if report.skipped_files > 0 {
+        let _ = writeln!(
+            s,
+            "  {} left out past --arch-max-files",
+            plural(report.skipped_files, "file")
+        );
+    }
+    if report.violations.is_empty() {
+        s.push_str("✓ no boundary violations\n");
+    } else {
+        let _ = writeln!(
+            s,
+            "⊘ {}",
+            plural(report.violations.len(), "boundary violation")
+        );
+        for v in &report.violations {
+            let target = v
+                .target
+                .as_ref()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "  {}:{}  {}  {} imports {}{target}",
+                v.path, v.line, v.rule, v.from, v.import
+            );
+            if !v.reason.is_empty() {
+                let _ = writeln!(s, "      {}", v.reason);
+            }
+        }
+    }
+    if !report.drift.is_empty() {
+        let _ = writeln!(
+            s,
+            "△ {}{}",
+            report.drift.len(),
+            if strict {
+                " drift (fails with --strict)"
+            } else {
+                " drift"
+            }
+        );
+        for d in &report.drift {
+            let place = match (&d.path, d.line) {
+                (Some(p), Some(l)) => format!("  ({p}:{l})"),
+                (Some(p), None) if d.from.is_some() => format!("  ({p})"),
+                _ => String::new(),
+            };
+            let _ = writeln!(s, "  {}: {}{place}", d.kind.label(), d.detail);
+        }
+    }
+    if !report.api_changes.is_empty() {
+        let _ = writeln!(
+            s,
+            "◇ {}",
+            plural(report.api_changes.len(), "public API change")
+        );
+        for c in &report.api_changes {
+            let sign = match c.change {
+                ApiChangeKind::Added => '+',
+                ApiChangeKind::Removed => '-',
+                ApiChangeKind::Changed => '~',
+            };
+            let _ = writeln!(
+                s,
+                "  {sign} {} {}  {}:{}",
+                c.symbol.kind.name(),
+                c.symbol.name,
+                c.path,
+                c.symbol.line
+            );
+        }
+    }
+    s
+}
+
+fn init(
+    config: &Config,
+    force: bool,
+    scan_only: bool,
+    out: &mut dyn Write,
+) -> Result<bool, String> {
+    let (_repo, root) = open(config)?;
+    let target = root.join(MODEL_PATH);
+    if target.exists() && !force {
+        return Err(format!(
+            "{MODEL_PATH} already exists; pass --force to replace it"
+        ));
+    }
+    let settings = config.arch_settings();
+    let facts = ast::Repo::new(&root);
+    let (paths, _) = super::check::list_files(&root, settings.max_files);
+    let files = super::check::scan(&facts, &paths);
+    let skeleton = bootstrap::skeleton(&files, settings.depth);
+    if skeleton.components.is_empty() {
+        return Err("found no Rust, TypeScript or Go files to model".to_owned());
+    }
+    let model = if scan_only {
+        skeleton
+    } else {
+        let explainer = config
+            .explainer(std::env::var_os("PATH").as_deref())
+            .map_err(|e| format!("can't ask an agent ({e}); pass --scan-only to write the inferred components alone"))?;
+        emit(
+            out,
+            &format!(
+                "Asking {} to describe the architecture…\n",
+                explainer.label()
+            ),
+        )?;
+        let groups = Groups::default();
+        let refined = bootstrap::refine(&explainer, &facts, &skeleton, &files, &groups);
+        groups.stop_all();
+        refined?
+    };
+    write_model(&target, &model.to_toml())?;
+    let report = Checker::new(&model)
+        .map(|c| c.check(&facts, &files, true))
+        .map_err(|e| e.to_string())?;
+    emit(
+        out,
+        &format!(
+            "Wrote {MODEL_PATH}: {}, {}, {}, {}, {}.\n{}Review it, commit it, and run `vert check`.\n",
+            plural(model.components.len(), "component"),
+            plural(model.flows.len(), "flow"),
+            plural(model.boundaries.len(), "boundary"),
+            plural(model.invariants.len(), "invariant"),
+            plural(model.decisions.len(), "decision"),
+            render(&report, Source::Committed, "whole repository", false),
+        ),
+    )?;
+    Ok(true)
+}
+
+/// Writes the model to `path`, creating `.vert`, with a header naming
+/// what reads it.
+fn write_model(path: &Path, toml: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    }
+    let text = format!(
+        "# The architecture of this repository, checked by `vert check`\n# (https://github.com/adlrocha/vert). Edit freely.\n\n{toml}"
+    );
+    std::fs::write(path, text).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// One component in `vert arch status --json`.
+#[derive(Debug, Serialize)]
+struct ComponentOutput<'a> {
+    name: &'a str,
+    role: &'a str,
+    files: usize,
+}
+
+/// What `vert arch status --json` prints.
+#[derive(Debug, Serialize)]
+struct StatusOutput<'a> {
+    model: &'a str,
+    components: Vec<ComponentOutput<'a>>,
+    edges: &'a [EdgeFact],
+    report: &'a CheckReport,
+}
+
+fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, String> {
+    let (repo, root) = open(config)?;
+    let settings: Settings = config.arch_settings();
+    let analysis = super::analyze(&root, repo.commondir(), &settings)?;
+    let report = &analysis.report;
+    let components: Vec<ComponentOutput<'_>> = analysis
+        .model
+        .components
+        .iter()
+        .map(|(name, c)| ComponentOutput {
+            name,
+            role: &c.role,
+            files: report.component_files.get(name).copied().unwrap_or(0),
+        })
+        .collect();
+    if json {
+        let text = serde_json::to_string_pretty(&StatusOutput {
+            model: analysis.source.label(),
+            components,
+            edges: &report.component_edges,
+            report,
+        })
+        .map_err(|e| e.to_string())?;
+        emit(out, &format!("{text}\n"))?;
+        return Ok(true);
+    }
+    let mut s = format!(
+        "Architecture of {} · {}\n\nComponents\n",
+        root.display(),
+        analysis.source.label()
+    );
+    let width = components
+        .iter()
+        .map(|c| c.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for c in &components {
+        let _ = writeln!(s, "  {:width$}  {:>4} files  {}", c.name, c.files, c.role);
+    }
+    s.push_str("\nDependencies\n");
+    for e in &report.component_edges {
+        let _ = writeln!(
+            s,
+            "  {} → {}  ({})",
+            e.from,
+            e.to,
+            plural(e.count, "import")
+        );
+    }
+    if report.component_edges.is_empty() {
+        s.push_str("  none\n");
+    }
+    let _ = write!(
+        s,
+        "\n{} · {} · {} · {}\n",
+        plural(analysis.model.boundaries.len(), "boundary"),
+        plural(report.violations.len(), "violation"),
+        plural(report.drift.len(), "drift item"),
+        languages(report),
+    );
+    if analysis.source == Source::Scan {
+        s.push_str("No model yet: run `vert arch init` to write one, or open the Arch tab (5).\n");
+    }
+    emit(out, &s)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::git::testutil::TestRepo;
+
+    const MODEL: &str = r#"version = 1
+[components.app]
+paths = ["src/app.rs"]
+[components.jobs]
+paths = ["src/jobs.rs"]
+[components.root]
+paths = ["src/lib.rs"]
+[[boundaries]]
+id = "no-io-in-app"
+from = "app"
+forbid_components = ["jobs"]
+forbid_imports = ["std::fs"]
+reason = "App stays pure"
+"#;
+
+    fn rust_repo() -> TestRepo {
+        let t = TestRepo::new();
+        t.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+        t.write("src/lib.rs", "pub mod app;\npub mod jobs;\n");
+        t.write("src/app.rs", "pub fn update() {}\n");
+        t.write("src/jobs.rs", "pub fn run() {}\n");
+        t.write(MODEL_PATH, MODEL);
+        t.commit("init");
+        t
+    }
+
+    /// Runs `vert ARGS` against `t` with its own cache, returning the
+    /// outcome and what it printed.
+    fn vert(t: &TestRepo, args: &[&str]) -> (Result<bool, String>, String) {
+        let mut line = vec!["vert".to_owned()];
+        line.extend(
+            args.iter()
+                .map(|a| (*a).replace("{repo}", &t.path().display().to_string())),
+        );
+        let config = Config::parse_from(line);
+        let mut out = Vec::new();
+        let result = execute(&config, &mut out).expect("a check subcommand");
+        (result, String::from_utf8(out).expect("utf8"))
+    }
+
+    #[test]
+    fn only_check_and_arch_are_handled_here() {
+        let config = Config::parse_from(["vert"]);
+        assert!(execute(&config, &mut Vec::new()).is_none());
+        assert!(run(&config).is_none());
+    }
+
+    #[test]
+    fn a_forbidden_import_fails_with_file_line_and_rule() {
+        let t = rust_repo();
+        let (ok, text) = vert(&t, &["check", "{repo}"]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(text.contains("✓ no boundary violations"), "{text}");
+
+        t.write(
+            "src/app.rs",
+            "use std::fs;\nuse crate::jobs::run;\npub fn update() {}\n",
+        );
+        let (ok, text) = vert(&t, &["check", "{repo}"]);
+        assert_eq!(ok, Ok(false));
+        assert!(
+            text.contains("src/app.rs:1  no-io-in-app  app imports std::fs"),
+            "{text}"
+        );
+        assert!(
+            text.contains("src/app.rs:2  no-io-in-app  app imports crate::jobs::run (jobs)"),
+            "{text}"
+        );
+        assert!(text.contains("App stays pure"));
+
+        let (ok, json) = vert(&t, &["check", "{repo}", "--json"]);
+        assert_eq!(ok, Ok(false));
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["report"]["violations"][0]["rule"], "no-io-in-app");
+        assert_eq!(parsed["report"]["violations"][0]["line"], 1);
+        assert_eq!(parsed["scope"], "whole repository");
+
+        let (ok, text) = vert(&t, &["check", "{repo}", "--working"]);
+        assert_eq!(ok, Ok(false));
+        assert!(text.contains("uncommitted changes"), "{text}");
+        assert!(
+            text.contains("◇ 0") || !text.contains('◇'),
+            "no public item changed: {text}"
+        );
+
+        t.write("src/app.rs", "pub fn update(x: u8) {}\npub fn view() {}\n");
+        let (ok, text) = vert(&t, &["check", "{repo}", "--diff"]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(text.contains("◇ 2 public API changes"), "{text}");
+        assert!(text.contains("~ fn update  src/app.rs:1"), "{text}");
+        assert!(text.contains("+ fn view  src/app.rs:2"), "{text}");
+    }
+
+    #[test]
+    fn diffs_since_a_base_and_strict_drift() {
+        let t = rust_repo();
+        t.rename_head_to_main();
+        t.write("src/extra.rs", "use std::fs;\n");
+        t.commit("extra");
+        let (ok, text) = vert(&t, &["check", "{repo}", "--diff", "main~1"]);
+        assert_eq!(ok, Ok(true), "drift alone passes: {text}");
+        assert!(text.contains("changes since main~1"));
+        assert!(
+            text.contains("unmapped file: src/extra.rs belongs to no component"),
+            "{text}"
+        );
+        let (ok, _) = vert(&t, &["check", "{repo}", "--diff", "main~1", "--strict"]);
+        assert_eq!(ok, Ok(false));
+        let (ok, _) = vert(&t, &["check", "{repo}", "--diff", "nope"]);
+        assert!(ok.is_err_and(|e| e.contains("can't find nope")));
+    }
+
+    #[test]
+    fn missing_or_broken_models_are_errors() {
+        let t = TestRepo::new();
+        t.write("src/lib.rs", "");
+        let (ok, _) = vert(&t, &["check", "{repo}"]);
+        assert!(ok.is_err_and(|e| e.contains("vert arch init")));
+        let (ok, _) = vert(&t, &["check", "{repo}", "--cached"]);
+        assert!(ok.is_err_and(|e| e.contains("no cached model")));
+        t.write(MODEL_PATH, "version = 9\n");
+        let (ok, _) = vert(&t, &["check", "{repo}"]);
+        assert!(ok.is_err_and(|e| e.contains("version 9")));
+        let outside = tempfile::tempdir().expect("tempdir");
+        let config = Config::parse_from(["vert", "check", &outside.path().display().to_string()]);
+        assert!(execute(&config, &mut Vec::new()).expect("check").is_err());
+    }
+
+    #[test]
+    fn init_writes_a_model_and_refuses_to_overwrite() {
+        let t = TestRepo::new();
+        t.write("go.mod", "module example.com/shop\n");
+        t.write("internal/store/store.go", "package store\nfunc Open() {}\n");
+        t.write("internal/store/db.go", "package store\n");
+        t.write(
+            "cmd/api/main.go",
+            "package main\nimport \"example.com/shop/internal/store\"\n",
+        );
+        t.write("cmd/api/routes.go", "package main\n");
+        t.write("web/app.ts", "import { x } from './util';\n");
+        t.write("web/util.ts", "export const x = 1;\n");
+        let (ok, text) = vert(&t, &["arch", "init", "{repo}", "--scan-only"]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(
+            text.contains("Wrote .vert/arch.toml: 3 components"),
+            "{text}"
+        );
+        let written = std::fs::read_to_string(t.path().join(MODEL_PATH)).expect("model");
+        assert!(written.starts_with("# The architecture"));
+        assert!(
+            written.contains("[components.cmd]") && written.contains("[components.internal]"),
+            "{written}"
+        );
+        let (ok, _) = vert(&t, &["arch", "init", "{repo}", "--scan-only"]);
+        assert!(ok.is_err_and(|e| e.contains("--force")));
+        let (ok, _) = vert(&t, &["arch", "init", "{repo}", "--scan-only", "--force"]);
+        assert_eq!(ok, Ok(true));
+        let (ok, text) = vert(&t, &["check", "{repo}"]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(text.contains("Go 4, TypeScript 2"), "{text}");
+
+        let (ok, _) = vert(&t, &["arch", "init", "{repo}", "--force", "--no-network"]);
+        assert!(ok.is_err_and(|e| e.contains("--scan-only")));
+        let empty = TestRepo::new();
+        empty.write("notes.md", "");
+        let (ok, _) = vert(&empty, &["arch", "init", "{repo}", "--scan-only"]);
+        assert!(ok.is_err_and(|e| e.contains("no Rust")));
+    }
+
+    #[test]
+    fn init_asks_the_agent_once() {
+        let t = TestRepo::new();
+        t.write("src/lib.rs", "pub mod a;\n");
+        t.write("src/a.rs", "pub struct A;\n");
+        let answer = t.path().join("answer.json");
+        std::fs::write(&answer, r#"{"components": [{"name": "core", "paths": ["src/**"], "role": "Everything", "owns": ["A"]}], "decisions": [{"id": "one", "summary": "One crate"}]}"#).expect("answer");
+        let cmd = format!("cat {}", answer.display());
+        let (ok, text) = vert(&t, &["arch", "init", "{repo}", "--explain-cmd", &cmd]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(text.contains("Asking "), "{text}");
+        let model = crate::arch::committed(t.path())
+            .expect("valid")
+            .expect("written");
+        assert_eq!(model.components["core"].owns, ["A"]);
+        assert_eq!(model.decisions[0].summary, "One crate");
+        let failing = [
+            "arch",
+            "init",
+            "{repo}",
+            "--force",
+            "--explain-cmd",
+            "echo nonsense",
+        ];
+        let (ok, _) = vert(&t, &failing);
+        assert!(ok.is_err_and(|e| e.contains("no JSON")));
+    }
+
+    #[test]
+    fn status_summarises_components_and_dependencies() {
+        let t = rust_repo();
+        t.write("src/app.rs", "use crate::jobs::run;\n");
+        let (ok, text) = vert(&t, &["arch", "status", "{repo}"]);
+        assert_eq!(ok, Ok(true));
+        assert!(text.contains("· .vert/arch.toml"), "{text}");
+        assert!(text.contains("app → jobs  (1 import)"), "{text}");
+        assert!(
+            text.contains("1 boundary · 1 violation · 0 drift items · Rust 3"),
+            "{text}"
+        );
+        let (ok, json) = vert(&t, &["arch", "status", "{repo}", "--json"]);
+        assert_eq!(ok, Ok(true));
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed["components"][0]["name"], "app");
+        assert_eq!(parsed["components"][0]["files"], 1);
+
+        std::fs::remove_file(t.path().join(MODEL_PATH)).expect("rm");
+        let (_, text) = vert(&t, &["arch", "status", "{repo}"]);
+        assert!(
+            text.contains("scan only") && text.contains("vert arch init"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn renders_skipped_files_and_strict_drift() {
+        let report = CheckReport {
+            skipped_files: 2,
+            unsupported_files: 1,
+            drift: vec![super::super::check::Drift {
+                kind: super::super::check::DriftKind::MissingOwned,
+                path: None,
+                line: None,
+                from: Some("a".to_owned()),
+                to: None,
+                detail: "a owns X".to_owned(),
+            }],
+            ..CheckReport::default()
+        };
+        let text = render(&report, Source::Cached, "whole repository", true);
+        assert!(text.contains("2 files left out"), "{text}");
+        assert!(text.contains("1 other"));
+        assert!(text.contains("△ 1 drift (fails with --strict)"));
+        assert!(text.contains("owned item missing: a owns X\n"), "{text}");
+    }
+}
