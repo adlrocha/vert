@@ -538,8 +538,8 @@ impl<'m> Checker<'m> {
     ) -> (CheckReport, StructuralDelta) {
         // The files the whole-repository walk reads, nothing else. A file
         // the checkout doesn't hold (deleted, or added by a branch or
-        // commit that isn't checked out) can't be asked about, so
-        // `ignore_paths` alone judges it.
+        // commit that isn't checked out) can't be asked about, so its path
+        // decides: not hidden, and not in `ignore_paths`.
         // A changed file behind a link or an unreadable directory goes
         // unchecked, and says so.
         let hidden = |path: &str| {
@@ -561,7 +561,8 @@ impl<'m> Checker<'m> {
                 } else if f.stat.status == FileStatus::Deleted
                     || std::fs::symlink_metadata(repo.root().join(path)).is_err()
                 {
-                    !self.matcher.is_ignored(path)
+                    !path.split('/').any(|part| part.starts_with('.'))
+                        && !self.matcher.is_ignored(path)
                 } else {
                     false
                 }
@@ -672,8 +673,9 @@ pub fn cap(mut files: Vec<String>, max: usize) -> (Vec<String>, usize) {
 /// Every file a check may read in the repository at `root`, in name
 /// order: what `ignore::WalkBuilder` walks by default (no hidden files,
 /// nothing `.gitignore`d or in an `.ignore` file) and `matcher` doesn't
-/// ignore. The one answer to which files a check reads, for the whole
-/// repository and for a change alike.
+/// ignore. The answer to which files a check reads, for the whole
+/// repository and for a change alike; only for a file the checkout doesn't
+/// hold does [`Checker::check_change`] go by its path.
 #[must_use]
 pub fn walk(root: &Path, matcher: &Matcher) -> Walk {
     let relative = |p: &Path| {

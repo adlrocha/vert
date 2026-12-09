@@ -18,7 +18,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use agents::{AgentsState, Picker, model_hint, pick_name};
 pub use arch::{
-    ArchItem, ArchQuestion, ArchState, ArchStop, EntryBadge, GuardState, stops as arch_stops,
+    ArchItem, ArchQuestion, ArchState, ArchStop, EntryBadge, GuardState, Unchecked,
+    stops as arch_stops,
 };
 pub use ask::{AnswerView, Answered, AskDraft, AskState, Pending};
 pub use branches::{

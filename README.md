@@ -598,9 +598,11 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   none of its files exports, or a `verified_by` file that is gone.
 - Hidden files and directories (`.github/`, `.storybook/`) and
   `.gitignore`d paths are never read, in a whole-repository check or a
-  change (a deleted one is gone from the walk, so only `ignore_paths`
-  keeps its removed items out of the list), so a component made only of
-  them has no files.
+  change, so a component made only of them has no files. `.gitignore` only
+  speaks for files in the checkout: one a change deletes, or a branch adds
+  without being checked out, is left out when hidden or in `ignore_paths`.
+- Pull requests aren't checked, as GitHub's diff may not match the files
+  you have. Check out the branch and open its own diff (`b`) for that.
 - `ignore_paths` lists globs no check looks at; it defaults to lock files,
   `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
   generated (`*.generated.*`), minified (`*.min.js`) and declaration

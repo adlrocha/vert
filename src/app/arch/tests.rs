@@ -934,3 +934,28 @@ fn uncommitted_work_in_linked_worktrees_is_checked_as_it_changes() {
     assert_eq!(asked(&effects), ["worktree:agent"]);
     assert!(!app.guardrails.badges.contains_key("worktree:agent"));
 }
+
+#[test]
+fn a_diff_without_a_check_says_why() {
+    let mut app = app(false);
+    assert_eq!(app.guardrails.check(7), Err(Unchecked::NoModel));
+    app.request_model();
+    assert_eq!(app.guardrails.check(7), Err(Unchecked::Pending), "reading");
+    app.update(Msg::ModelLoaded(Ok(None)));
+    assert_eq!(app.guardrails.check(7), Err(Unchecked::NoModel));
+    let (_t, a) = analysis(Some(MODEL));
+    app.request_arch();
+    app.update(Msg::ArchLoaded(Ok(a)));
+    assert_eq!(app.guardrails.check(7), Err(Unchecked::Pending));
+    let generation = app.guardrails.generation;
+    let mut came = |guard| {
+        app.update(Msg::ChangeChecked {
+            key: 7,
+            generation,
+            guard,
+        });
+        app.guardrails.check(7).cloned()
+    };
+    assert_eq!(came(None), Err(Unchecked::Unavailable));
+    assert_eq!(came(Some(Box::default())), Ok(Guard::default()));
+}

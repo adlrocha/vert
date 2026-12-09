@@ -12,7 +12,8 @@ use ratatui::widgets::Paragraph;
 use super::pane::{Detail, change_style, diagram_rows, legend, scrolled};
 use super::{Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, wrap};
 use crate::app::{
-    ConcernFix, ExplainView, Item, Pane, Status, concern_key, invariant_key, items, violation_key,
+    ConcernFix, ExplainView, Item, Pane, Status, Unchecked, concern_key, invariant_key, items,
+    violation_key,
 };
 use crate::arch::check::ApiChangeKind;
 use crate::arch::guard::Guard;
@@ -50,26 +51,26 @@ pub struct ConcernMarks<'a> {
     pub now: i64,
 }
 
+/// How the fixes asked for a diff's concerns and guardrails went, by key.
+type Fixes<'a> = Option<&'a BTreeMap<String, ConcernFix>>;
+
 /// Draws the explain view.
 ///
 /// `asking` is since when the agent has been answering a follow-up question,
 /// and `fixes` how the fixes asked for its concerns went.
 /// `guard` is vert's own architecture check of the change, shown while
-/// the agent works.
+/// the agent works too, or why there is none.
 pub fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
     v: &mut ExplainView,
-    (asking, fixes, guard): (
-        Option<i64>,
-        Option<&BTreeMap<String, ConcernFix>>,
-        Option<&Guard>,
-    ),
+    (asking, fixes, guard): (Option<i64>, Fixes<'_>, Result<&Guard, Unchecked>),
     now: i64,
     tick: usize,
 ) {
     let [summary, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
-    let guard = v.explanation().and_then(|e| e.guard.as_deref()).or(guard);
+    let unchecked = guard.err();
+    let guard = guard.ok();
     draw_summary(frame, summary, v, (asking, guard), now, tick);
     match &v.status {
         Status::Asking(since) => {
@@ -125,7 +126,7 @@ pub fn draw(
             ]));
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        Status::Ready(..) => draw_ready(frame, body, v, fixes, now),
+        Status::Ready(..) => draw_ready(frame, body, v, (fixes, unchecked), now),
     }
 }
 
@@ -267,7 +268,7 @@ fn draw_ready(
     frame: &mut Frame<'_>,
     area: Rect,
     v: &mut ExplainView,
-    fixes: Option<&BTreeMap<String, ConcernFix>>,
+    (fixes, unchecked): (Fixes<'_>, Option<Unchecked>),
     now: i64,
 ) {
     // Borrowed by field, so the scroll positions stay writable.
@@ -329,7 +330,8 @@ fn draw_ready(
         fixes,
         now,
     };
-    let (lines, target_rows) = detail_lines(e, item, usize::from(inner.width), selected, marks);
+    let pane = (usize::from(inner.width), selected);
+    let (lines, target_rows) = detail_lines(e, item, pane, marks, unchecked);
     let h = usize::from(inner.height);
     v.height = h;
     v.rows = lines.len();
@@ -408,14 +410,14 @@ fn item_title(e: &Explanation, item: Item) -> String {
 fn detail_lines(
     e: &Explanation,
     item: Item,
-    pane_width: usize,
-    selected: Option<usize>,
+    (pane_width, selected): (usize, Option<usize>),
     marks: ConcernMarks<'_>,
+    unchecked: Option<Unchecked>,
 ) -> (Vec<Line<'static>>, Vec<usize>) {
     let mut out = Detail::new(pane_width, selected);
     match item {
         Item::Overview => overview(&mut out, e),
-        Item::Guardrails => guardrails(&mut out, e, marks),
+        Item::Guardrails => guardrails(&mut out, e, marks, unchecked),
         Item::Behaviors => behaviors(&mut out, e),
         Item::Step(i) => {
             if let Some(step) = e.steps.get(i) {
@@ -517,14 +519,23 @@ fn overview(out: &mut Detail, e: &Explanation) {
     out.text(&counts.join(" · "), theme::muted());
 }
 
-/// *Guardrails*: what vert's check found, then the agent's judgement
+/// *Guardrails*: what vert's check found, or why it is `unchecked`, then the agent's judgement
 /// against each invariant. Violations and strained invariants are stops,
 /// marked like concerns.
-fn guardrails(out: &mut Detail, e: &Explanation, marks: ConcernMarks<'_>) {
+fn guardrails(
+    out: &mut Detail,
+    e: &Explanation,
+    marks: ConcernMarks<'_>,
+    unchecked: Option<Unchecked>,
+) {
     match &e.guard {
         Some(g) => guard_facts(out, g, Some(marks)),
         None => out.text(
-            "vert didn't check this change: there is no architecture model (write .vert/arch.toml, or open the Arch tab, 5), or the change has no local checkout, as for a pull request.",
+            match unchecked {
+                Some(Unchecked::NoModel) => "vert didn't check this change: there is no architecture model. Write .vert/arch.toml, or open the Arch tab (5).",
+                Some(Unchecked::Unavailable) => "vert can't check this change: pull requests aren't checked (a branch's own diff is), and otherwise its checkout can't be read.",
+                Some(Unchecked::Pending) | None => "vert is checking this change…",
+            },
             theme::muted(),
         ),
     }

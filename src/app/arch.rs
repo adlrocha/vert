@@ -179,6 +179,17 @@ pub struct GuardState {
     pub guards: HashMap<u64, (u64, Option<Box<Guard>>)>,
 }
 
+/// Why a diff has no check to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unchecked {
+    /// There is no model to check it against.
+    NoModel,
+    /// The model or the check hasn't come yet.
+    Pending,
+    /// It can't be checked: a pull request, or an unreadable checkout.
+    Unavailable,
+}
+
 impl GuardState {
     /// No model read yet; at most `max_checks` changes a badge pass.
     #[must_use]
@@ -204,6 +215,20 @@ impl GuardState {
             .get(&key)
             .filter(|(generation, _)| *generation == self.generation)
             .map(|(_, g)| g.as_deref())
+    }
+
+    /// The check of the diff `key` against the current model, or why there
+    /// is none to show.
+    ///
+    /// # Errors
+    /// Why not: see [`Unchecked`].
+    pub fn check(&self, key: u64) -> Result<&Guard, Unchecked> {
+        match self.current(key) {
+            Some(Some(guard)) => Ok(guard),
+            Some(None) => Err(Unchecked::Unavailable),
+            None if self.modelled() || self.model_load.in_flight => Err(Unchecked::Pending),
+            None => Err(Unchecked::NoModel),
+        }
     }
 
     /// The number of a new read of the model.

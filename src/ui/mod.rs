@@ -52,7 +52,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             draw_crumbs(frame, tabs, &[app.tab.title(), &v.entry.short, "Explain"]);
             let asking = app.explain.question_asked(v.key);
             let fixes = app.explain.concern_fixes(v.key);
-            let guard = app.guardrails.current(v.key).flatten();
+            let guard = app.guardrails.check(v.key);
             explain::draw(frame, body, v, (asking, fixes, guard), app.now, app.tick);
             explain::EXPLAIN_HINTS
         }
@@ -2816,6 +2816,7 @@ summary = "Only 16 colours"
             ..crate::arch::guard::Guard::default()
         };
         // While the agent works, vert's own check shows at once.
+        app.guardrails.model = Some((std::sync::Arc::default(), crate::arch::Source::Committed));
         app.guardrails.guards.insert(
             key,
             (app.guardrails.generation, Some(Box::new(guard.clone()))),
@@ -2884,5 +2885,27 @@ summary = "Only 16 colours"
         ] {
             assert!(s.contains(needle), "missing {needle}:\n{s}");
         }
+        // Without a check, the pane says why.
+        press(&mut app, KeyCode::Char('k'));
+        let model = || {
+            let m = crate::arch::model::ArchModel {
+                ignore_paths: vec!["gen/**".to_owned()],
+                ..crate::arch::model::ArchModel::default()
+            };
+            Some((Box::new(m), crate::arch::Source::Committed))
+        };
+        app.update(Msg::ModelLoaded(Ok(model())));
+        let s = screen(&mut app, 140, 30);
+        assert!(s.contains("vert is checking this change"), "{s}");
+        app.update(Msg::ChangeChecked {
+            key,
+            generation: app.guardrails.generation,
+            guard: None,
+        });
+        let s = screen(&mut app, 140, 30);
+        assert!(s.contains("vert can't check this change"), "{s}");
+        app.update(Msg::ModelLoaded(Ok(None)));
+        let s = screen(&mut app, 140, 30);
+        assert!(s.contains("there is no architecture model"), "{s}");
     }
 }

@@ -270,25 +270,7 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::Quit | Effect::Edit { .. } | Effect::SetAgent(_) => return None,
         // The update check may have nothing to say; every other effect answers.
         Effect::CheckUpdate => return check_update(ctx),
-        Effect::LoadCommits => {
-            // Loads are serialised by the app, so this lock is uncontended.
-            let mut cache = ctx
-                .commit_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            Msg::Commits(
-                open()
-                    .and_then(|repo| {
-                        git::feed::load_commits_cached(
-                            &repo,
-                            ctx.commit_limit,
-                            &ctx.labeler,
-                            &mut cache,
-                        )
-                    })
-                    .map_err(|e| describe(&e)),
-            )
-        }
+        Effect::LoadCommits => Msg::Commits(load_commits(ctx)),
         Effect::LoadWorktree => Msg::Worktree(
             open()
                 .and_then(|repo| git::feed::load_worktree(&repo, &ctx.labeler, age::now()))
@@ -318,7 +300,25 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
             fresh,
         } => explain(ctx, key, &entry, &files, fresh),
         Effect::Ask(asked) => ask(ctx, &asked),
-        check @ (Effect::CheckChange { .. } | Effect::CheckEntries { .. }) => checked(ctx, check)?,
+        Effect::CheckChange {
+            key,
+            entry,
+            files,
+            model,
+            generation,
+        } => Msg::ChangeChecked {
+            key,
+            generation,
+            guard: check_with(ctx, &entry, &files, &model).map(Box::new),
+        },
+        Effect::CheckEntries {
+            entries,
+            model,
+            generation,
+        } => Msg::EntriesChecked {
+            generation,
+            badges: badges(ctx, &entries, &model),
+        },
         Effect::LoadArch => Msg::ArchLoaded(analyze(ctx).map(Box::new)),
         Effect::LoadModel => Msg::ModelLoaded(load_model(ctx)),
         Effect::BootstrapArch => Msg::ArchBootstrapped(bootstrap(ctx).map(Box::new)),
@@ -467,42 +467,31 @@ fn check_change(
     ))
 }
 
-/// The answer to a [`Effect::CheckChange`] or [`Effect::CheckEntries`].
-fn checked(ctx: &Context, effect: Effect) -> Option<Msg> {
-    match effect {
-        Effect::CheckChange {
-            key,
-            entry,
-            files,
-            model,
-            generation,
-        } => Some(Msg::ChangeChecked {
-            key,
-            generation,
-            guard: check_with(ctx, &entry, &files, &model).map(Box::new),
-        }),
-        Effect::CheckEntries {
-            entries,
-            model,
-            generation,
-        } => Some(Msg::EntriesChecked {
-            generation,
-            badges: badges(ctx, &entries, &model),
-        }),
-        _ => None,
-    }
+/// Reads the feed's commits, reusing what the last load worked out.
+fn load_commits(ctx: &Context) -> Result<Vec<Entry>, String> {
+    // Loads are serialised by the app, so this lock is uncontended.
+    let mut cache = ctx
+        .commit_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    git::open(&ctx.workdir)
+        .and_then(|repo| {
+            git::feed::load_commits_cached(&repo, ctx.commit_limit, &ctx.labeler, &mut cache)
+        })
+        .map_err(|e| describe(&e))
 }
 
 /// The check of `entry`'s change, whose diff is `files`, against `model`;
-/// `None` when its checkout can't be read. A pull request without a local
-/// checkout has no new side to read, so it isn't checked.
+/// `None` when its checkout can't be read. A pull request isn't checked,
+/// even with its branch checked out: the diff is GitHub's, and the files
+/// here may be at another commit or edited since.
 fn check_with(
     ctx: &Context,
     entry: &Entry,
     files: &[git::diff::FileDiff],
     model: &crate::arch::model::ArchModel,
 ) -> Option<crate::arch::guard::Guard> {
-    if matches!(entry.target, Target::PullRequest(_)) && entry.root.is_none() {
+    if matches!(entry.target, Target::PullRequest(_)) {
         return None;
     }
     let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
@@ -1454,9 +1443,12 @@ mod tests {
         t.write("src/app.rs", "pub struct App;\n");
         let base = t.commit("clean");
         t.write("src/extra.rs", "pub fn extra() {}\n");
+        t.write(".storybook/preview.ts", "export const hidden = 1;\n");
         let head = t.commit("extra");
-        // Not in the checkout: as on a branch without a worktree.
+        // Not in the checkout: as on a branch without a worktree. The
+        // hidden one stays out, as it does when checked out.
         std::fs::remove_file(t.path().join("src/extra.rs")).expect("rm");
+        std::fs::remove_dir_all(t.path().join(".storybook")).expect("rm");
         let mut e = Entry::blank(Target::Range {
             base: Some(base),
             head,
@@ -1534,22 +1526,26 @@ mod tests {
         };
         assert_eq!(a.source, crate::arch::Source::Committed);
         assert_eq!(a.report.violations.len(), 1);
-        // A pull request without a checkout has no new side to check.
+        // A pull request isn't checked, even with its branch checked out:
+        // what this checkout holds (the import above) isn't its doing.
         let mut pr = wt;
         pr.target = Target::PullRequest(1);
-        let Some(Msg::ChangeChecked { guard: None, .. }) = run(
-            Effect::CheckChange {
-                key: 4,
-                entry: Box::new(pr.clone()),
-                files,
-                model,
-                generation: 5,
-            },
-            &c,
-        ) else {
-            panic!("unchecked")
-        };
-        assert_eq!(badges_of(&c, &pr), Vec::new());
+        for root in [None, Some(t.path().to_owned())] {
+            pr.root = root;
+            let Some(Msg::ChangeChecked { guard: None, .. }) = run(
+                Effect::CheckChange {
+                    key: 4,
+                    entry: Box::new(pr.clone()),
+                    files: files.clone(),
+                    model: std::sync::Arc::clone(&model),
+                    generation: 5,
+                },
+                &c,
+            ) else {
+                panic!("unchecked")
+            };
+            assert_eq!(badges_of(&c, &pr), Vec::new());
+        }
     }
 
     fn badges_of(c: &Context, e: &Entry) -> Vec<crate::app::EntryBadge> {
