@@ -564,8 +564,8 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   file no component claims or several do, an item a component `owns` that
   none of its files exports, or a `verified_by` file that is gone.
 - Hidden files and directories (`.github/`, `.storybook/`) and
-  `.gitignore`d paths are never read, so a component made only of them has
-  no files.
+  `.gitignore`d paths are never read, in a whole-repository check or a
+  change, so a component made only of them has no files.
 - `ignore_paths` lists globs no check looks at; it defaults to lock files,
   `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
   generated (`*.generated.*`), minified (`*.min.js`) and declaration
@@ -591,7 +591,7 @@ import. It never needs the network.
 | `--diff [BASE]` | Check only what changed since BASE (from where it meets `HEAD`), uncommitted work included, and list the public items it added, removed or changed. Without BASE, only uncommitted changes. Give the path before it: `vert check ~/app --diff main` |
 | `--working` | Only uncommitted changes, like `--diff` without BASE |
 | `--json` | The report as JSON, for coding agents and CI |
-| `--strict` | Fail on drift too, and when the check left files out past `--arch-max-files` |
+| `--strict` | Fail on drift too, when the check left files out past `--arch-max-files`, and when a source file couldn't be read as UTF-8 text. With `--diff`/`--working`, drift is only undeclared dependencies and unmapped or ambiguous files |
 | `--cached` | Use the model `vert arch init --cache` kept for this repository instead of `.vert/arch.toml` |
 
 **`vert arch init`** writes `.vert/arch.toml`. It infers components from

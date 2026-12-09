@@ -233,16 +233,21 @@ impl Repo {
     /// it can't be read or isn't a language vert understands.
     #[must_use]
     pub fn facts_of(&self, path: &str) -> FileFacts {
+        self.read_facts(path).unwrap_or_else(|| FileFacts {
+            language: Language::of(path),
+            ..FileFacts::default()
+        })
+    }
+
+    /// Like [`Repo::facts_of`], but `None` when `path` is in a language
+    /// vert understands and couldn't be read as UTF-8 text, so a caller
+    /// can tell an unread file from one without imports.
+    #[must_use]
+    pub fn read_facts(&self, path: &str) -> Option<FileFacts> {
         if Language::of(path).is_none() {
-            return FileFacts::default();
+            return Some(FileFacts::default());
         }
-        self.read(path).map_or_else(
-            || FileFacts {
-                language: Language::of(path),
-                ..FileFacts::default()
-            },
-            |text| self.facts(path, &text),
-        )
+        self.read(path).map(|text| self.facts(path, &text))
     }
 }
 
@@ -440,6 +445,20 @@ pub fn delta(
     files: &[crate::git::diff::FileDiff],
     sides: &dyn Sides,
 ) -> StructuralDelta {
+    delta_with(repo, files, sides, &|path| {
+        sides.after(path).map(|t| repo.facts(path, &t))
+    })
+}
+
+/// [`delta`], taking each touched file's new facts from `after` instead
+/// of reading and parsing it again, for a caller that already has them.
+#[must_use]
+pub fn delta_with(
+    repo: &Repo,
+    files: &[crate::git::diff::FileDiff],
+    sides: &dyn Sides,
+    after: &dyn Fn(&str) -> Option<FileFacts>,
+) -> StructuralDelta {
     let mut out = StructuralDelta::default();
     for f in files {
         let path = f.stat.path.as_str();
@@ -456,7 +475,7 @@ pub fn delta(
             .then(|| sides.before(old_path))
             .flatten()
             .map(|t| repo.facts(old_path, &t));
-        let new = sides.after(path).map(|t| repo.facts(path, &t));
+        let new = after(path);
         out.add_file(path, old.as_ref(), new.as_ref());
     }
     out

@@ -129,8 +129,8 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
     let facts = ast::Repo::new(&root);
     let (report, scope) = match (args.diff.as_deref(), args.working) {
         (None, false) => {
-            let (files, skipped) = super::read_repo(&facts, &root, &model, settings.max_files)?;
-            let report = super::check_repo(&model, &facts, &files, skipped)?;
+            let read = super::read_repo(&facts, &root, checker.matcher(), settings.max_files);
+            let report = super::check_repo(&model, &facts, &read)?;
             (report, "whole repository".to_owned())
         }
         (Some(""), _) | (None, true) => {
@@ -222,18 +222,33 @@ fn sanitized(text: &str) -> String {
     })
 }
 
+/// What a check couldn't look at: files past `--arch-max-files`, and
+/// source files it couldn't read (which fail `--strict`).
+fn left_out(report: &CheckReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.skipped_files > 0 {
+        lines.push(format!(
+            "{} left out past --arch-max-files",
+            plural(report.skipped_files, "file")
+        ));
+    }
+    if let Some(first) = report.unread_files.first() {
+        lines.push(format!(
+            "{} couldn't be read as UTF-8 text, so went unchecked (first: {first})",
+            plural(report.unread_files.len(), "source file")
+        ));
+    }
+    lines
+}
+
 fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
     let mut s = format!(
         "vert check · {} · {scope} · {}\n",
         source.label(),
         languages(report)
     );
-    if report.skipped_files > 0 {
-        let _ = writeln!(
-            s,
-            "  {} left out past --arch-max-files",
-            plural(report.skipped_files, "file")
-        );
+    for line in left_out(report) {
+        let _ = writeln!(s, "  {line}");
     }
     if report.violations.is_empty() {
         s.push_str("✓ no boundary violations\n");
@@ -355,13 +370,14 @@ fn init(
         ));
     }
     let facts = ast::Repo::new(&root);
-    let (files, skipped) = super::read_repo(
+    let read = super::read_repo(
         &facts,
         &root,
-        &super::model::ArchModel::default(),
+        &super::default_ignores()?,
         settings.max_files,
-    )?;
-    let skeleton = bootstrap::skeleton(&files, settings.depth);
+    );
+    let files = &read.files;
+    let skeleton = bootstrap::skeleton(files, settings.depth);
     if skeleton.components.is_empty() {
         return Err("found no Rust, TypeScript or Go files to model".to_owned());
     }
@@ -381,7 +397,7 @@ fn init(
         let groups = Groups::default();
         #[cfg(unix)]
         let watching = stop_on_signal(&groups)?;
-        let refined = bootstrap::refine(&explainer, &facts, &skeleton, &files, &groups);
+        let refined = bootstrap::refine(&explainer, &facts, &skeleton, files, &groups);
         #[cfg(unix)]
         watching.close();
         groups.stop_all();
@@ -403,7 +419,7 @@ fn init(
         super::write(&root, &model)?;
         format!("Wrote {MODEL_PATH}")
     };
-    let report = super::check_repo(&model, &facts, &files, skipped)?;
+    let report = super::check_repo(&model, &facts, &read)?;
     emit(
         out,
         &format!(
@@ -508,12 +524,8 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         plural(report.drift.len(), "drift item"),
         languages(report),
     );
-    if report.skipped_files > 0 {
-        let _ = writeln!(
-            s,
-            "{} left out past --arch-max-files",
-            plural(report.skipped_files, "file")
-        );
+    for line in left_out(report) {
+        let _ = writeln!(s, "{line}");
     }
     if analysis.source == Source::Scan {
         s.push_str("No model yet: run `vert arch init` to write one.\n");
@@ -590,6 +602,46 @@ reason = "App stays pure"
         let watching = stop_on_signal(&groups).expect("installed");
         watching.close();
         assert!(watching.is_closed());
+    }
+
+    #[test]
+    fn a_source_file_vert_cannot_read_fails_strict() {
+        let t = rust_repo();
+        // Latin-1, not UTF-8: vert can't read it, so can't vouch for it.
+        std::fs::write(t.path().join("src/latin.rs"), b"// caf\xe9\nuse std::fs;\n")
+            .expect("write");
+        let (ok, text) = vert(&t, &["check", "{repo}"]);
+        assert_eq!(ok, Ok(true), "{text}");
+        assert!(
+            text.contains("1 source file couldn't be read as UTF-8 text, so went unchecked (first: src/latin.rs)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Rust 4"),
+            "an unread file isn't counted: {text}"
+        );
+        let (ok, _) = vert(&t, &["check", "{repo}", "--strict"]);
+        assert_eq!(ok, Ok(false));
+        // The same holds for a change.
+        let (ok, text) = vert(&t, &["check", "{repo}", "--working", "--strict"]);
+        assert_eq!(ok, Ok(false), "{text}");
+        assert!(text.contains("src/latin.rs"), "{text}");
+    }
+
+    #[test]
+    fn a_change_reads_only_what_the_whole_repository_check_reads() {
+        let t = rust_repo();
+        t.write(".gitignore", "generated.rs\n");
+        t.write(".storybook/preview.ts", "import fs from 'fs';\n");
+        t.write("generated.rs", "pub fn made() {}\n");
+        let (whole, text) = vert(&t, &["check", "{repo}", "--strict"]);
+        assert_eq!(whole, Ok(true), "{text}");
+        let (change, text) = vert(&t, &["check", "{repo}", "--working", "--strict"]);
+        assert_eq!(change, Ok(true), "{text}");
+        assert!(
+            !text.contains("preview") && !text.contains("made"),
+            "{text}"
+        );
     }
 
     #[test]

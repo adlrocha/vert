@@ -2,7 +2,7 @@
 
 use git2::{Diff, Repository};
 
-use super::{Context, FileStat, GitError, Target, delta_stat, make_diff};
+use super::{Context, FileStat, GitError, Target, delta_stat, diff_to_workdir, make_diff};
 
 /// The role of a line in a hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,16 +179,7 @@ pub fn load_since(repo: &Repository, base: git2::Oid) -> Result<Vec<FileDiff>, G
         .find_commit(base)
         .and_then(|c| c.tree())
         .ctx("read the base tree")?;
-    let mut opts = git2::DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true);
-    let mut diff = repo
-        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut opts))
-        .ctx("diff against the base")?;
-    diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))
-        .ctx("detect renames")?;
-    read_files(&diff)
+    read_files(&diff_to_workdir(repo, Some(&tree))?)
 }
 
 /// Parses a unified diff (as `git diff` or GitHub produce it).

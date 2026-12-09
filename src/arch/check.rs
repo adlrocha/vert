@@ -129,6 +129,9 @@ pub struct EdgeFact {
     pub count: usize,
     /// Up to three files with such an import, as `path:line`.
     pub samples: Vec<String>,
+    /// The first such import's file and line.
+    #[serde(skip)]
+    pub first: Option<(String, usize)>,
 }
 
 /// Most sample files kept per edge.
@@ -156,6 +159,9 @@ pub struct CheckReport {
     /// Files checked, by component.
     #[serde(default)]
     pub component_files: BTreeMap<String, usize>,
+    /// Source files vert couldn't read or decode, so couldn't check.
+    #[serde(default)]
+    pub unread_files: Vec<String>,
 }
 
 impl CheckReport {
@@ -165,7 +171,19 @@ impl CheckReport {
     #[must_use]
     pub fn passes(&self, strict: bool) -> bool {
         self.violations.is_empty()
-            && (!strict || (self.drift.is_empty() && self.skipped_files == 0))
+            && (!strict
+                || (self.drift.is_empty()
+                    && self.skipped_files == 0
+                    && self.unread_files.is_empty()))
+    }
+
+    /// Records the source files that couldn't be read. An owned item may
+    /// be in one of them, so missing owned items are not reported then.
+    pub fn unread(&mut self, paths: Vec<String>) {
+        if !paths.is_empty() {
+            self.drift.retain(|d| d.kind != DriftKind::MissingOwned);
+        }
+        self.unread_files = paths;
     }
 
     /// Records that `skipped` files were left out past `--arch-max-files`.
@@ -378,6 +396,7 @@ impl<'m> Checker<'m> {
                         to: to.clone(),
                         count: 0,
                         samples: Vec::new(),
+                        first: Some((path.to_owned(), import.line)),
                     });
                 edge.count += 1;
                 if edge.samples.len() < SAMPLES {
@@ -430,15 +449,10 @@ impl<'m> Checker<'m> {
                     .is_some_and(|allowed| !allowed.contains(&edge.to))
             })
             .map(|edge| {
-                let sample = edge.samples.first().cloned().unwrap_or_default();
-                let (path, line) = sample
-                    .rsplit_once(':')
-                    .map_or((sample.clone(), None), |(p, l)| {
-                        (p.to_owned(), l.parse().ok())
-                    });
+                let (path, line) = edge.first.clone().unzip();
                 Drift {
                     kind: DriftKind::UndeclaredEdge,
-                    path: Some(path),
+                    path,
                     line,
                     from: Some(edge.from.clone()),
                     to: Some(edge.to.clone()),
@@ -502,30 +516,45 @@ impl<'m> Checker<'m> {
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
-        // Ignored files can't break a rule or change an API: never read.
+        // The files the whole-repository walk would read, nothing else.
+        let git = git2::Repository::open(repo.root()).ok();
         let files: Vec<FileDiff> = files
             .iter()
-            .filter(|f| !self.matcher.is_ignored(&f.stat.path))
+            .filter(|f| {
+                !self.matcher.is_ignored(&f.stat.path) && walked(git.as_ref(), &f.stat.path)
+            })
             .cloned()
             .collect();
-        let files = files.as_slice();
-        let touched: Vec<(String, FileFacts)> = files
+        let mut touched: Vec<(String, FileFacts)> = Vec::new();
+        let mut unread = Vec::new();
+        for f in files
             .iter()
             .filter(|f| f.stat.status != FileStatus::Deleted)
-            .map(|f| {
-                let path = f.stat.path.clone();
-                let facts = match Language::of(&path) {
-                    Some(_) => sides
-                        .after(&path)
-                        .map(|t| repo.facts(&path, &t))
-                        .unwrap_or_default(),
-                    None => FileFacts::default(),
-                };
-                (path, facts)
-            })
-            .collect();
+        {
+            let path = f.stat.path.clone();
+            if Language::of(&path).is_none() {
+                touched.push((path, FileFacts::default()));
+            } else if let Some(text) = sides.after(&path) {
+                let facts = repo.facts(&path, &text);
+                touched.push((path, facts));
+            } else {
+                unread.push(path);
+            }
+        }
         let mut report = self.check(repo, &touched, false);
-        let delta = ast::delta(repo, files, sides);
+        report.unread(unread.clone());
+        // Each new side is parsed once, here; an unread file has no delta.
+        let read: Vec<FileDiff> = files
+            .into_iter()
+            .filter(|f| !unread.contains(&f.stat.path))
+            .collect();
+        let after = |path: &str| {
+            touched
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, facts)| facts.clone())
+        };
+        let delta = ast::delta_with(repo, &read, sides, &after);
         let component = |path: &str| self.matcher.component_of(path);
         let change = |path: &String, change, symbol: &Symbol| ApiChange {
             path: path.clone(),
@@ -602,11 +631,24 @@ pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, u
 
 /// Reads every file of `files` (paths in `repo`) that vert understands.
 #[must_use]
-pub fn scan(repo: &ast::Repo, files: &[String]) -> Vec<(String, FileFacts)> {
-    files
-        .iter()
-        .map(|p| (p.clone(), repo.facts_of(p)))
-        .collect()
+pub fn scan(repo: &ast::Repo, files: &[String]) -> (Vec<(String, FileFacts)>, Vec<String>) {
+    let mut read = Vec::with_capacity(files.len());
+    let mut unread = Vec::new();
+    for p in files {
+        match repo.read_facts(p) {
+            Some(facts) => read.push((p.clone(), facts)),
+            None => unread.push(p.clone()),
+        }
+    }
+    (read, unread)
+}
+
+/// Whether the whole-repository walk reads `path`: it skips hidden files
+/// and directories and, in `git`, gitignored paths.
+#[must_use]
+pub fn walked(git: Option<&git2::Repository>, path: &str) -> bool {
+    !path.split('/').any(|part| part.starts_with('.'))
+        && !git.is_some_and(|g| g.is_path_ignored(path).unwrap_or(false))
 }
 
 #[cfg(test)]

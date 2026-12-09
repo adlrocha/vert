@@ -139,39 +139,59 @@ pub struct Analysis {
     pub files: Vec<(String, FileFacts)>,
 }
 
-/// The files of the repository at `root` that `ignoring`'s `ignore_paths`
-/// let through, read (at most `max_files` of those vert understands), and
-/// how many were left out past that.
-///
-/// # Errors
-/// A message when `ignoring`'s globs don't compile.
+/// What [`read_repo`] read of a repository.
+#[derive(Debug, Clone, Default)]
+pub struct RepoFiles {
+    /// Every file read, with its facts.
+    pub files: Vec<(String, FileFacts)>,
+    /// How many files were left out past `--arch-max-files`.
+    pub skipped: usize,
+    /// Source files that couldn't be read or decoded.
+    pub unread: Vec<String>,
+}
+
+/// The files of the repository at `root` that `ignoring` lets through,
+/// read (at most `max_files` of those vert understands).
+#[must_use]
 pub fn read_repo(
     repo: &ast::Repo,
     root: &Path,
-    ignoring: &ArchModel,
+    ignoring: &model::Matcher,
     max_files: usize,
-) -> Result<(Vec<(String, FileFacts)>, usize), String> {
-    let matcher = model::Matcher::new(ignoring).map_err(|e| e.to_string())?;
-    let (paths, skipped) = check::list_files(root, max_files, &matcher);
-    Ok((check::scan(repo, &paths), skipped))
+) -> RepoFiles {
+    let (paths, skipped) = check::list_files(root, max_files, ignoring);
+    let (files, unread) = check::scan(repo, &paths);
+    RepoFiles {
+        files,
+        skipped,
+        unread,
+    }
 }
 
-/// `files` (read by [`read_repo`], `skipped` left out) checked against
-/// `model` as a whole repository: the one place a truncated read is
-/// recorded, so `--strict` treats every caller alike.
+/// The ignore list of a repository without a model.
+///
+/// # Errors
+/// Never in practice: the default globs compile.
+pub fn default_ignores() -> Result<model::Matcher, String> {
+    model::Matcher::new(&ArchModel::default()).map_err(|e| e.to_string())
+}
+
+/// `read` (from [`read_repo`]) checked against `model` as a whole
+/// repository: the one place truncated and unread files are recorded, so
+/// `--strict` treats every caller alike.
 ///
 /// # Errors
 /// A message when `model` doesn't compile.
 pub fn check_repo(
     model: &ArchModel,
     repo: &ast::Repo,
-    files: &[(String, FileFacts)],
-    skipped: usize,
+    read: &RepoFiles,
 ) -> Result<CheckReport, String> {
     let mut report = Checker::new(model)
-        .map(|c| c.check(repo, files, true))
+        .map(|c| c.check(repo, &read.files, true))
         .map_err(|e| e.to_string())?;
-    report.truncated(skipped);
+    report.truncated(read.skipped);
+    report.unread(read.unread.clone());
     Ok(report)
 }
 
@@ -185,13 +205,19 @@ pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analy
     let loaded = load(root, git_dir, settings).map_err(|e| e.to_string())?;
     let repo = ast::Repo::new(root);
     // Without a model, the default ignore list.
-    let ignoring = loaded
-        .as_ref()
-        .map_or_else(ArchModel::default, |(m, _)| m.clone());
-    let (files, skipped) = read_repo(&repo, root, &ignoring, settings.max_files)?;
-    let (model, source) =
-        loaded.unwrap_or_else(|| (bootstrap::skeleton(&files, settings.depth), Source::Scan));
-    let report = check_repo(&model, &repo, &files, skipped)?;
+    let ignoring = match &loaded {
+        Some((m, _)) => model::Matcher::new(m).map_err(|e| e.to_string())?,
+        None => default_ignores()?,
+    };
+    let read = read_repo(&repo, root, &ignoring, settings.max_files);
+    let (model, source) = loaded.unwrap_or_else(|| {
+        (
+            bootstrap::skeleton(&read.files, settings.depth),
+            Source::Scan,
+        )
+    });
+    let report = check_repo(&model, &repo, &read)?;
+    let files = read.files;
     Ok(Analysis {
         model,
         source,
