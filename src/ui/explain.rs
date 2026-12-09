@@ -9,8 +9,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{self, Detail, change_style, diagram_rows, legend, scrolled};
-use super::{Hints, clock, empty_state, panel, plural, spinner, truncate, wrap};
+use super::pane::{self, Detail, change_style, diagram_rows, legend, not_read, scrolled};
+use super::{Hints, clean_mark, clock, empty_state, panel, plural, spinner, truncate, wrap};
 use crate::app::{
     ConcernFix, ExplainView, Item, Pane, Status, Unchecked, concern_key, invariant_key, items,
     violation_key,
@@ -213,10 +213,13 @@ fn draw_summary(
         let mut spans = vec![Span::raw(" ")];
         let badge = g.badge();
         if badge.violations == 0 {
-            spans.push(Span::styled(
-                "✓ no boundary broken ",
-                Style::default().fg(theme::ADDED),
-            ));
+            let (mark, style) = clean_mark(&g.report);
+            let text = if g.report.unchecked() == 0 {
+                "no boundary broken"
+            } else {
+                "no boundary broken in what was read"
+            };
+            spans.push(Span::styled(format!("{mark} {text} "), style));
         }
         spans.extend(super::badge_spans(Some(badge)));
         let untested = v.explanation().map_or(0, |e| e.untested_behaviors);
@@ -332,11 +335,12 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
                     format!("⊘ Guardrails {broken}"),
                     Style::default().fg(theme::REMOVED),
                 )
-            } else if e.guard.is_none() {
+            } else if let Some(g) = &e.guard {
+                let (mark, style) = clean_mark(&g.report);
+                (format!("{mark} Guardrails"), style)
+            } else {
                 // Nothing was checked: no tick for it.
                 ("○ Guardrails".to_owned(), theme::muted())
-            } else {
-                ("✓ Guardrails".to_owned(), Style::default().fg(theme::ADDED))
             }
         }
         Item::Behaviors => (
@@ -573,8 +577,15 @@ fn mark_line(
 fn guard_facts(out: &mut Detail, g: &Guard, marks: Option<ConcernMarks<'_>>) {
     let r = &g.report;
     let red = Style::default().fg(theme::REMOVED);
+    not_read(out, r);
     if r.violations.is_empty() {
-        out.text("✓ No boundary broken.", Style::default().fg(theme::ADDED));
+        let (mark, style) = clean_mark(r);
+        let text = if r.unchecked() == 0 {
+            "No boundary broken."
+        } else {
+            "No boundary broken in what was read."
+        };
+        out.text(&format!("{mark} {text}"), style);
     } else {
         out.heading("Boundaries broken");
         for v in &r.violations {
@@ -735,5 +746,24 @@ mod tests {
         };
         let (row, _) = outline_row(&checked, Item::Guardrails);
         assert_eq!(row, "✓ Guardrails");
+        // A check that couldn't read a changed file can't vouch for it.
+        let guard = Guard {
+            report: crate::arch::check::CheckReport {
+                unread_files: vec!["src/link".to_owned()],
+                ..crate::arch::check::CheckReport::default()
+            },
+            ..Guard::default()
+        };
+        let mut out = Detail::new(120, None);
+        guard_facts(&mut out, &guard, None);
+        let text: String = out.lines.iter().map(ToString::to_string).collect();
+        assert!(text.contains("src/link") && text.contains("in what was read"));
+        assert!(!text.contains('✓'), "{text}");
+        let partial = Explanation {
+            guard: Some(Box::new(guard)),
+            ..Explanation::default()
+        };
+        let (row, _) = outline_row(&partial, Item::Guardrails);
+        assert_eq!(row, "? Guardrails");
     }
 }

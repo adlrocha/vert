@@ -107,8 +107,9 @@ in, and what deserves a second look.
   offline in milliseconds and needs no compiler or language server.
   `vert arch init` writes a first model for you. With a model, feed and
   branch rows carry badges: `⊘2` boundary violations, `△1` drift, `◇3`
-  public API changes. A branch with uncommitted work shows the larger count
-  of its uncommitted and committed changes. See
+  public API changes, `?1` changed files vert couldn't read. A branch with
+  uncommitted work shows, for each count, the larger of its uncommitted and
+  committed ones. See
   [Architecture checks](#architecture-checks).
 - **Arch tab:** `5` shows the system map, the boundaries with live ✓ and ⊘,
   each component with its dependencies, files and the lines of work
@@ -283,8 +284,8 @@ model, if one is set, in `VERT_EXPLAIN_MODEL`.
   where to look first.
 
 The agent is told about the part of the architecture the change touches:
-its components and their neighbours, and the flows, boundaries, invariants
-and decisions about them. Without `.vert/arch.toml` (or a cached model) it
+its components and their neighbours, and the flows, boundaries and
+invariants about them, plus every decision. Without `.vert/arch.toml` (or a cached model) it
 gets the repository's `AGENTS.md` or `CLAUDE.md` instead, up to `--explain-max-diff-kb`.
 Boundary violations and strained invariants can be marked with `space` and
 fixed with `f` like concerns; the request names the rule, why it exists
@@ -657,8 +658,8 @@ readable only by you) instead, so nothing in the repository changes, and
 **Badges.** With a model, vert checks uncommitted work, every branch and
 the newest `--arch-max-checks` commits (default 40; older history is never
 checked), at most that many changes per pass, and marks their rows: `⊘`
-boundaries broken, `△` drift, `◇` public items changed. Checks are local
-and run with `--no-network` too.
+boundaries broken, `△` drift, `◇` public items changed, `?` changed files
+it couldn't read. Checks are local and run with `--no-network` too.
 
 **`vert arch status`** lists the components with their file counts, the
 dependencies between them, and what a check finds (`--json` for a
@@ -676,6 +677,9 @@ languages it read. The outline lists:
   dependency `allow_components` doesn't declare has a yellow arrow, one a
   boundary forbids a red one.
 - **Boundaries**, each ✓ or ⊘ with its violations, and the **invariants**.
+  A ✓ means vert read everything: when it couldn't, or stopped at
+  `--arch-max-files`, a boundary without violations has a `?`, and the map
+  says what was left out.
 - **Components:** role, owned items (△ when no file exports one), what each
   depends on and is used by, the lines of work touching it (`●`), commits
   in the Hotspots tab's window, and its files.

@@ -11,10 +11,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{self, Detail, diagram_rows, legend, scrolled};
-use super::{Hints, clock, empty_state, panel, plural, spinner, truncate, width, wrap};
+use super::pane::{self, Detail, diagram_rows, legend, not_read, scrolled};
+use super::{Hints, clean_mark, clock, empty_state, panel, plural, spinner, truncate, width, wrap};
 use crate::app::{App, ArchItem, ArchState, Pane};
-use crate::arch::check::DriftKind;
+use crate::arch::check::{CheckReport, DriftKind};
 use crate::arch::{Analysis, Source};
 use crate::explain::{Change, Diagram, Edge, Node};
 use crate::theme;
@@ -106,6 +106,52 @@ fn draw_error(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
+/// What the check found and how much it read, for the header.
+fn findings(r: &CheckReport) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    if r.violations.is_empty() {
+        let (mark, style) = clean_mark(r);
+        let read = if r.unchecked() > 0 {
+            " in what was read"
+        } else {
+            ""
+        };
+        out.push(Span::styled(
+            format!("{mark} no boundary violations{read}"),
+            style,
+        ));
+    } else {
+        out.push(Span::styled(
+            format!("⊘ {}", plural(r.violations.len(), "violation")),
+            Style::default().fg(theme::REMOVED),
+        ));
+    }
+    if !r.drift.is_empty() {
+        out.push(Span::styled(
+            format!("  △ {}", plural(r.drift.len(), "drift item")),
+            Style::default().fg(theme::WARN),
+        ));
+    }
+    if r.unchecked() > 0 {
+        out.push(Span::styled(
+            format!("  ? {} not read", plural(r.unchecked(), "file")),
+            Style::default().fg(theme::WARN),
+        ));
+    }
+    let languages: Vec<String> = r
+        .languages
+        .iter()
+        .map(|(lang, n)| format!("{lang} {n}"))
+        .collect();
+    if !languages.is_empty() {
+        out.push(Span::styled(
+            format!("  · {}", languages.join(", ")),
+            theme::muted(),
+        ));
+    }
+    out
+}
+
 fn draw_summary(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
     let room = usize::from(area.width).saturating_sub(2);
@@ -137,36 +183,8 @@ fn draw_summary(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
     }
     frame.render_widget(Line::from(first), l1);
-    let r = &a.report;
     let mut second = vec![Span::raw(" ")];
-    if r.violations.is_empty() {
-        second.push(Span::styled(
-            "✓ no boundary violations",
-            Style::default().fg(theme::ADDED),
-        ));
-    } else {
-        second.push(Span::styled(
-            format!("⊘ {}", plural(r.violations.len(), "violation")),
-            Style::default().fg(theme::REMOVED),
-        ));
-    }
-    if !r.drift.is_empty() {
-        second.push(Span::styled(
-            format!("  △ {}", plural(r.drift.len(), "drift item")),
-            Style::default().fg(theme::WARN),
-        ));
-    }
-    let languages: Vec<String> = r
-        .languages
-        .iter()
-        .map(|(lang, n)| format!("{lang} {n}"))
-        .collect();
-    if !languages.is_empty() {
-        second.push(Span::styled(
-            format!("  · {}", languages.join(", ")),
-            theme::muted(),
-        ));
-    }
+    second.extend(findings(&a.report));
     if let Some(since) = app.arch.describing {
         second.push(Span::styled(
             format!(
@@ -212,7 +230,8 @@ fn outline_row(app: &App, a: &Analysis, item: ArchItem) -> (String, Style) {
             let id = a.model.boundaries.get(i).map_or("", |b| b.id.as_str());
             let broken = r.violations_of(id).count();
             if broken == 0 {
-                (format!("✓ {id}"), Style::default().fg(theme::ADDED))
+                let (mark, style) = clean_mark(r);
+                (format!("{mark} {id}"), style)
             } else {
                 (
                     format!("⊘ {id} {broken}"),
@@ -415,6 +434,10 @@ fn detail_lines(
                     ("▶", Standing::Forbidden.style(), "forbidden"),
                 ],
             );
+            if a.report.unchecked() > 0 {
+                out.blank();
+                not_read(&mut out, &a.report);
+            }
             if a.source == Source::Scan {
                 out.blank();
                 out.text(
@@ -472,12 +495,7 @@ fn detail_lines(
                     );
                 }
                 out.blank();
-                for (n, paragraph) in answer.split("\n\n").enumerate() {
-                    if n > 0 {
-                        out.blank();
-                    }
-                    out.text(paragraph, theme::text());
-                }
+                out.paragraphs(answer);
             }
         }
     }
@@ -503,7 +521,13 @@ fn boundary(out: &mut Detail, a: &Analysis, i: usize) {
         out.blank();
         let broken: Vec<_> = a.report.violations_of(&b.id).collect();
         if broken.is_empty() {
-            out.text("✓ The code keeps to it.", Style::default().fg(theme::ADDED));
+            let (mark, style) = clean_mark(&a.report);
+            if a.report.unchecked() == 0 {
+                out.text(&format!("{mark} The code keeps to it."), style);
+            } else {
+                out.text(&format!("{mark} The code vert read keeps to it."), style);
+                not_read(out, &a.report);
+            }
         } else {
             out.heading(&format!("⊘ {}", plural(broken.len(), "violation")));
             for v in broken {

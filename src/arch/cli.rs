@@ -226,35 +226,18 @@ fn sanitized(text: &str) -> String {
     })
 }
 
-/// What a check couldn't look at: files past `--arch-max-files`, and
-/// source files it couldn't read (which fail `--strict`).
-fn left_out(report: &CheckReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    if report.skipped_files > 0 {
-        lines.push(format!(
-            "{} left out past --arch-max-files",
-            plural(report.skipped_files, "file")
-        ));
-    }
-    if let Some(first) = report.unread_files.first() {
-        lines.push(format!(
-            "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
-            plural(report.unread_files.len(), "path")
-        ));
-    }
-    lines
-}
-
 fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
     let mut s = format!(
         "vert check · {} · {scope} · {}\n",
         source.label(),
         languages(report)
     );
-    for line in left_out(report) {
+    for line in report.left_out() {
         let _ = writeln!(s, "  {line}");
     }
-    if report.violations.is_empty() {
+    if report.violations.is_empty() && report.unchecked() > 0 {
+        s.push_str("? no boundary violations in what was read\n");
+    } else if report.violations.is_empty() {
         s.push_str("✓ no boundary violations\n");
     } else {
         let _ = writeln!(
@@ -518,7 +501,7 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         plural(report.drift.len(), "drift item"),
         languages(report),
     );
-    for line in left_out(report) {
+    for line in report.left_out() {
         let _ = writeln!(s, "{line}");
     }
     if analysis.source == Source::Scan {
@@ -1002,6 +985,8 @@ reason = "App stays pure"
         };
         let text = render(&report, Source::Cached, "whole repository", false);
         assert!(text.contains("2 files left out"), "{text}");
+        assert!(text.contains("? no boundary violations in what was read"));
+        assert!(!text.contains('✓'), "{text}");
         assert!(text.contains("1 other"));
         assert!(text.contains("△ 1 drift (fails with --strict)"));
         let strict = render(&report, Source::Cached, "whole repository", true);

@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use super::{highlight, marker, truncate, width, wrap};
 use crate::app::ListPos;
+use crate::arch::check::CheckReport;
 use crate::explain::question::Question;
 use crate::explain::{Change, Diagram, Ref, tree};
 use crate::theme;
@@ -130,6 +131,16 @@ impl Detail {
         }
     }
 
+    /// An agent's prose, a blank line between its paragraphs.
+    pub(super) fn paragraphs(&mut self, text: &str) {
+        for (n, paragraph) in text.split("\n\n").enumerate() {
+            if n > 0 {
+                self.blank();
+            }
+            self.text(paragraph, theme::text());
+        }
+    }
+
     /// A question, its answer and the code the answer points at.
     pub(super) fn question(&mut self, q: &Question) {
         self.asked(&q.question, q.about.as_deref());
@@ -139,12 +150,7 @@ impl Detail {
     /// An answer and the code it points at, under its question.
     pub(super) fn answer(&mut self, q: &Question) {
         self.blank();
-        for (n, paragraph) in q.answer.split("\n\n").enumerate() {
-            if n > 0 {
-                self.blank();
-            }
-            self.text(paragraph, theme::text());
-        }
+        self.paragraphs(&q.answer);
         if !q.refs.is_empty() {
             self.blank();
             self.heading("Code");
@@ -247,6 +253,13 @@ pub(super) fn change_style(change: Change) -> (&'static str, Style) {
                 .add_modifier(Modifier::CROSSED_OUT),
         ),
         Change::Same => ("", theme::muted()),
+    }
+}
+
+/// What a check couldn't look at, if anything.
+pub(super) fn not_read(out: &mut Detail, report: &CheckReport) {
+    for line in report.left_out() {
+        out.prefixed("? ", Style::default().fg(theme::WARN), &line);
     }
 }
 

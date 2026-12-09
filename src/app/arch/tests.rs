@@ -452,6 +452,7 @@ fn badges_are_checked_for_changes_against_a_model() {
         violations: 1,
         drift: 0,
         api: 2,
+        unread: 0,
     };
     let effects = app.update(checked(
         &app,
@@ -535,6 +536,7 @@ fn an_answer_for_what_a_change_was_is_dropped() {
         violations: 3,
         drift: 0,
         api: 0,
+        unread: 0,
     };
     app.update(checked(
         &app,
@@ -781,6 +783,7 @@ fn badges_asked_for_against_an_older_model_are_dropped() {
         violations: 9,
         drift: 0,
         api: 0,
+        unread: 0,
     };
     let effects = app.update(checked(
         &app,
@@ -1001,4 +1004,38 @@ fn a_read_older_than_the_model_never_replaces_the_screen() {
     app.update(Msg::ArchLoaded(Ok(scan.clone())));
     let effects = app.update(Msg::ModelLoaded(Ok(cached())));
     assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+}
+
+#[test]
+fn a_change_that_moves_while_it_is_checked_takes_no_badge_from_before() {
+    let mut app = app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    let at = |byte: u8| {
+        let mut e = Entry::blank(Target::Commit(
+            git2::Oid::from_bytes(&[byte; 20]).expect("oid"),
+        ));
+        e.id = "moving".to_owned();
+        e
+    };
+    let asked = |effects: &[Effect]| match effects {
+        [Effect::CheckEntries { entries, .. }] => entries[0].target,
+        other => panic!("{other:?}"),
+    };
+    let effects = app.update(Msg::Commits(Ok(vec![at(1)])));
+    assert_eq!(asked(&effects), at(1).target);
+    assert_eq!(app.update(Msg::Commits(Ok(vec![at(2)]))), []);
+    let badge = |target| EntryBadge {
+        id: "moving".to_owned(),
+        target,
+        badge: Some(Badge {
+            violations: 1,
+            ..Badge::default()
+        }),
+    };
+    let effects = app.update(checked(&app, vec![badge(at(1).target)]));
+    assert!(!app.guardrails.badges.contains_key("moving"));
+    assert_eq!(asked(&effects), at(2).target, "and it is checked as it is");
+    app.update(checked(&app, vec![badge(at(2).target)]));
+    assert!(app.guardrails.badges.contains_key("moving"));
 }

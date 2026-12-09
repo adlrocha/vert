@@ -175,11 +175,35 @@ impl CheckReport {
     /// that didn't read everything can't vouch for it).
     #[must_use]
     pub fn passes(&self, strict: bool) -> bool {
-        self.violations.is_empty()
-            && (!strict
-                || (self.drift.is_empty()
-                    && self.skipped_files == 0
-                    && self.unread_files.is_empty()))
+        self.violations.is_empty() && (!strict || (self.drift.is_empty() && self.unchecked() == 0))
+    }
+
+    /// How many files and paths the check couldn't look at. With any, a
+    /// clean report only speaks for what was read.
+    #[must_use]
+    pub const fn unchecked(&self) -> usize {
+        self.skipped_files + self.unread_files.len()
+    }
+
+    /// What the check couldn't look at, a sentence each: files past
+    /// `--arch-max-files`, and source files it couldn't read.
+    #[must_use]
+    pub fn left_out(&self) -> Vec<String> {
+        let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+        let mut lines = Vec::new();
+        if self.skipped_files > 0 {
+            lines.push(format!(
+                "{} left out past --arch-max-files",
+                count(self.skipped_files, "file")
+            ));
+        }
+        if let Some(first) = self.unread_files.first() {
+            lines.push(format!(
+                "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
+                count(self.unread_files.len(), "path")
+            ));
+        }
+        lines
     }
 
     /// Records the source files that couldn't be read. An owned item may

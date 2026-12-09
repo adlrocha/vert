@@ -765,12 +765,23 @@ impl App {
             .chain(linked_changes(branches))
             .chain(branches.iter().filter_map(|b| b.changes.as_ref()))
             .chain(self.feed.commits.iter().take(self.guardrails.max_checks));
-        let entries: Vec<Entry> = candidates
+        let waiting: Vec<&Entry> = candidates
             .filter(|e| self.guardrails.checked.get(&e.id) != Some(&e.target))
+            .collect();
+        if self.guardrails.badging {
+            // The pass under way may be checking what these were before
+            // they moved: its answer for them is dropped.
+            for e in waiting {
+                self.guardrails.checked.remove(&e.id);
+            }
+            return Vec::new();
+        }
+        let entries: Vec<Entry> = waiting
+            .into_iter()
             .take(self.guardrails.max_checks)
             .map(Entry::without_files)
             .collect();
-        if entries.is_empty() || self.guardrails.badging {
+        if entries.is_empty() {
             return Vec::new();
         }
         self.guardrails.badging = true;

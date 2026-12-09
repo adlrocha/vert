@@ -722,10 +722,21 @@ fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
                 Count::Violations => ('⊘', theme::REMOVED),
                 Count::Drift => ('△', theme::WARN),
                 Count::Api => ('◇', theme::INFO),
+                Count::Unread => ('?', theme::WARN),
             };
             Span::styled(format!("{mark}{n} "), Style::default().fg(colour))
         })
         .collect()
+}
+
+/// The mark of a check that found nothing wrong: a ✓ only when it read
+/// everything.
+fn clean_mark(report: &crate::arch::check::CheckReport) -> (&'static str, Style) {
+    if report.unchecked() == 0 {
+        ("✓", Style::default().fg(theme::ADDED))
+    } else {
+        ("?", Style::default().fg(theme::WARN))
+    }
 }
 
 /// Left selection marker.
@@ -2625,6 +2636,29 @@ summary = "Only 16 colours"
     }
 
     #[test]
+    fn a_partial_read_is_never_drawn_as_a_clean_pass() {
+        let (_t, mut app) = arch_app(Some(ARCH_MODEL), "pub struct App;\n");
+        let a = app.arch.analysis.as_mut().expect("analysis");
+        assert_eq!(a.report.violations, []);
+        a.report.truncated(2);
+        a.report.unread(vec!["src/link".to_owned()]);
+        let s = screen(&mut app, 160, 30);
+        for needle in [
+            "? no boundary violations in what was read",
+            "? 3 files not read",
+            "? pure-app",
+            "2 files left out past --arch-max-files",
+            "src/link",
+        ] {
+            assert!(s.contains(needle), "missing {needle}:\n{s}");
+        }
+        select_arch(&mut app, crate::app::ArchItem::Boundary(0));
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("? The code vert read keeps to it."), "{s}");
+        assert!(!s.contains("✓"), "{s}");
+    }
+
+    #[test]
     fn the_arch_tab_renders_a_clean_model() {
         let (_t, mut app) = arch_app(Some(ARCH_MODEL), "pub struct App;\npub struct Gone;\n");
         let s = screen(&mut app, 160, 30);
@@ -2770,6 +2804,7 @@ summary = "Only 16 colours"
                 violations: 2,
                 drift: 1,
                 api: 3,
+                unread: 0,
             },
         );
         let s = screen(&mut app, 160, 30);
@@ -2810,6 +2845,7 @@ summary = "Only 16 colours"
             violations,
             drift: 0,
             api,
+            unread: 0,
         };
         let badges = &mut app.guardrails.badges;
         badges.insert("worktree:agent".to_owned(), badge(1, 2));

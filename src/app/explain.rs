@@ -149,34 +149,47 @@ pub fn invariant_key(c: &crate::explain::InvariantCheck) -> String {
     format!("invariant:{}", c.id)
 }
 
-/// The guardrails of `e` that can be marked and fixed: each boundary
-/// violation vert found, then each invariant the agent saw violated or
-/// strained.
+/// A guardrail that can be marked and fixed.
+enum Markable<'a> {
+    Violation(&'a crate::arch::check::Violation),
+    Invariant(&'a crate::explain::InvariantCheck),
+}
+
+/// The guardrails of `e` that can be marked and fixed, in display order:
+/// each boundary violation vert found, then each invariant the agent saw
+/// violated or strained. [`guard_marks`] and [`stops`] both follow it, so
+/// an index means the same guardrail in either.
+fn markable(e: &Explanation) -> impl Iterator<Item = Markable<'_>> {
+    let violations = e.guard.iter().flat_map(|g| &g.report.violations);
+    let invariants = e.invariant_checks.iter().filter(|c| c.status.fixable());
+    violations
+        .map(Markable::Violation)
+        .chain(invariants.map(Markable::Invariant))
+}
+
+/// What marking and fixing needs of each guardrail of `e` that allows it:
+/// the boundary violations vert found, then the invariants the agent saw
+/// violated or strained.
 #[must_use]
 pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
-    let violations = e
-        .guard
-        .iter()
-        .flat_map(|g| &g.report.violations)
-        .map(|v| GuardMark {
-            key: violation_key(v),
-            path: Some(v.path.clone()),
-            line: Some(v.line),
-            hunk: None,
-            request: crate::fix::violation_request(v),
-        });
-    let invariants = e
-        .invariant_checks
-        .iter()
-        .filter(|c| c.status.fixable())
-        .map(|c| GuardMark {
-            key: invariant_key(c),
-            path: c.refs.first().map(|r| r.path.clone()),
-            line: None,
-            hunk: c.refs.first().and_then(|r| r.hunk),
-            request: crate::fix::invariant_request(c),
-        });
-    violations.chain(invariants).collect()
+    markable(e)
+        .map(|m| match m {
+            Markable::Violation(v) => GuardMark {
+                key: violation_key(v),
+                path: Some(v.path.clone()),
+                line: Some(v.line),
+                hunk: None,
+                request: crate::fix::violation_request(v),
+            },
+            Markable::Invariant(c) => GuardMark {
+                key: invariant_key(c),
+                path: c.refs.first().map(|r| r.path.clone()),
+                line: None,
+                hunk: c.refs.first().and_then(|r| r.hunk),
+                request: crate::fix::invariant_request(c),
+            },
+        })
+        .collect()
 }
 
 impl ExplainView {
@@ -276,20 +289,17 @@ pub fn stops(e: &Explanation, item: Item) -> Vec<Stop<'_>> {
             .map_or_else(Vec::new, |s| s.refs.iter().collect())),
         Item::Unexplained => at(e.unexplained.iter().collect()),
         Item::Behaviors => at(e.behaviors.iter().flat_map(|b| &b.refs).collect()),
-        Item::Guardrails => {
-            let invariants = e.invariant_checks.iter().filter(|c| c.status.fixable());
-            let violations = e.guard.iter().flat_map(|g| &g.report.violations);
-            violations
-                .map(|_| None)
-                .chain(invariants.map(|c| c.refs.first()))
-                .enumerate()
-                .map(|(i, pointer)| Stop {
-                    pointer,
-                    concern: None,
-                    guard: Some(i),
-                })
-                .collect()
-        }
+        Item::Guardrails => markable(e)
+            .enumerate()
+            .map(|(i, m)| Stop {
+                pointer: match m {
+                    Markable::Violation(_) => None,
+                    Markable::Invariant(c) => c.refs.first(),
+                },
+                concern: None,
+                guard: Some(i),
+            })
+            .collect(),
         Item::Question(i) => at(e
             .questions
             .get(i)
@@ -1526,6 +1536,7 @@ mod tests {
             violations: 1,
             drift: 0,
             api: 0,
+            unread: 0,
         };
         a.guardrails.badges.insert(id.clone(), fresh);
         // The diff may be older than what the row points at now.

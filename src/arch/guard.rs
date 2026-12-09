@@ -35,6 +35,8 @@ pub struct Badge {
     pub drift: usize,
     /// Public API changes (`◇`).
     pub api: usize,
+    /// Changed files the check couldn't read (`?`).
+    pub unread: usize,
 }
 
 /// What one number of a [`Badge`] counts.
@@ -46,13 +48,15 @@ pub enum Count {
     Drift,
     /// Public API changes.
     Api,
+    /// Files the check couldn't read.
+    Unread,
 }
 
 impl Badge {
     /// Whether there is nothing to show.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.violations == 0 && self.drift == 0 && self.api == 0
+        self.violations == 0 && self.drift == 0 && self.api == 0 && self.unread == 0
     }
 
     /// The larger of each count: what a row shows for a line of work with
@@ -61,9 +65,9 @@ impl Badge {
     ///
     /// ```
     /// use vert::arch::guard::Badge;
-    /// let dirty = Badge { violations: 1, drift: 0, api: 1 };
-    /// let committed = Badge { violations: 0, drift: 2, api: 3 };
-    /// assert_eq!(dirty.worst(committed), Badge { violations: 1, drift: 2, api: 3 });
+    /// let dirty = Badge { violations: 1, api: 1, ..Badge::default() };
+    /// let committed = Badge { drift: 2, api: 3, ..Badge::default() };
+    /// assert_eq!(dirty.worst(committed), Badge { violations: 1, drift: 2, api: 3, unread: 0 });
     /// ```
     #[must_use]
     pub fn worst(self, other: Self) -> Self {
@@ -71,6 +75,7 @@ impl Badge {
             violations: self.violations.max(other.violations),
             drift: self.drift.max(other.drift),
             api: self.api.max(other.api),
+            unread: self.unread.max(other.unread),
         }
     }
 
@@ -79,7 +84,7 @@ impl Badge {
     ///
     /// ```
     /// use vert::arch::guard::{Badge, Count};
-    /// let b = Badge { violations: 1, drift: 0, api: 3 };
+    /// let b = Badge { violations: 1, api: 3, ..Badge::default() };
     /// assert_eq!(b.parts(), vec![(Count::Violations, 1), (Count::Api, 3)]);
     /// ```
     #[must_use]
@@ -88,6 +93,7 @@ impl Badge {
             (Count::Violations, self.violations),
             (Count::Drift, self.drift),
             (Count::Api, self.api),
+            (Count::Unread, self.unread),
         ]
         .into_iter()
         .filter(|(_, n)| *n > 0)
@@ -103,6 +109,7 @@ impl Guard {
             violations: self.report.violations.len(),
             drift: self.report.drift.len(),
             api: self.report.api_changes.len(),
+            unread: self.report.unchecked(),
         }
     }
 }
@@ -338,7 +345,12 @@ fn one_line(text: &str) -> String {
 pub fn facts(guard: &Guard) -> String {
     let mut out = String::new();
     let r = &guard.report;
-    if r.violations.is_empty() {
+    for line in r.left_out() {
+        let _ = writeln!(out, "Not checked: {line}.");
+    }
+    if r.violations.is_empty() && r.unchecked() > 0 {
+        out.push_str("Boundary violations: none in what was read.\n");
+    } else if r.violations.is_empty() {
         out.push_str("Boundary violations: none.\n");
     } else {
         out.push_str("Boundary violations:\n");
