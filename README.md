@@ -280,7 +280,7 @@ model, if one is set, in `VERT_EXPLAIN_MODEL`.
 The agent is told about the part of the architecture the change touches:
 its components and their neighbours, and the flows, boundaries, invariants
 and decisions about them. Without `.vert/arch.toml` (or a cached model) it
-gets the repository's `AGENTS.md` or `CLAUDE.md` instead, up to 8 KiB.
+gets the repository's `AGENTS.md` or `CLAUDE.md` instead, up to `--explain-max-diff-kb`.
 Boundary violations and strained invariants can be marked with `space` and
 fixed with `f` like concerns; the request names the rule, why it exists
 and where it is broken.
@@ -693,10 +693,10 @@ for you to edit and commit; vert never commits it.
 **Questions.** `a` asks the agent about the architecture. It gets the
 model and what the check found, may read the code, and its answers appear
 in the outline as `Q1`, `Q2`, …. Answers are cached under the model and
-question.
+question; one given before the model changed says so.
 
 `.vert/arch.toml` and the code are watched: editing either reads the
-architecture again while the tab is open.
+architecture again while the tab is open, or else when you next open it.
 
 ### Options
 
@@ -727,7 +727,7 @@ architecture again while the tab is open.
 | `--explain-model` / `VERT_EXPLAIN_MODEL` | agent's default | Model the agent uses, in its own naming |
 | `--explain-cmd` / `VERT_EXPLAIN_CMD` | — | Shell command to use instead of a known agent |
 | `--explain-timeout-secs` / `VERT_EXPLAIN_TIMEOUT_SECS` | 600 | How long an agent may take to explain or fix |
-| `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers |
+| `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers; also caps the agent notes sent without a model, and the model sent with a question on the Arch tab |
 | `--arch-max-files`       | 20000   | Most files an architecture check of the whole repository reads |
 | `--arch-max-checks`      | 40      | Newest commits that get architecture badges, and most changes checked in one pass |
 

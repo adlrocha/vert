@@ -348,14 +348,14 @@ fn questions_are_written_sent_and_answered() {
             .is_some_and(|n| n.contains("still answering"))
     );
     app.update(Msg::ArchAnswered {
-        question: "Why?".to_owned(),
+        asked: about("Why?"),
         result: Ok("Because.".to_owned()),
     });
     assert_eq!(app.arch.item(), Some(ArchItem::Question(0)));
     // An answer on another tab is announced; a failure says why.
     press(&mut app, KeyCode::Char('2'));
     app.update(Msg::ArchAnswered {
-        question: "And?".to_owned(),
+        asked: about("And?"),
         result: Ok("So.".to_owned()),
     });
     assert!(
@@ -364,7 +364,7 @@ fn questions_are_written_sent_and_answered() {
             .is_some_and(|n| n.contains("Arch tab"))
     );
     app.update(Msg::ArchAnswered {
-        question: "Hm?".to_owned(),
+        asked: about("Hm?"),
         result: Err("agent died".to_owned()),
     });
     assert!(
@@ -798,4 +798,36 @@ fn checked(app: &App, badges: Vec<EntryBadge>) -> Msg {
         generation: app.guardrails.generation,
         badges,
     }
+}
+
+/// `question`, asked about an empty model.
+fn about(question: &str) -> Box<ArchQuestion> {
+    Box::new(ArchQuestion {
+        model: ArchModel::default(),
+        report: CheckReport::default(),
+        question: question.to_owned(),
+    })
+}
+
+#[test]
+fn code_changed_on_another_tab_is_read_when_the_tab_opens() {
+    let mut app = app(false);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a.clone())));
+    press(&mut app, KeyCode::Char('1'));
+    let effects = app.update(Msg::Changed([Change::Workdir].into()));
+    assert!(!effects.contains(&Effect::LoadArch), "not while off screen");
+    assert!(press(&mut app, KeyCode::Char('5')).contains(&Effect::LoadArch));
+    // It changes again before that read is done: one more follows.
+    press(&mut app, KeyCode::Char('1'));
+    app.update(Msg::Changed([Change::Workdir].into()));
+    assert_eq!(press(&mut app, KeyCode::Char('5')), []);
+    assert!(
+        app.update(Msg::ArchLoaded(Ok(a.clone())))
+            .contains(&Effect::LoadArch)
+    );
+    app.update(Msg::ArchLoaded(Ok(a)));
+    press(&mut app, KeyCode::Char('1'));
+    assert_eq!(press(&mut app, KeyCode::Char('5')), [], "nothing changed");
 }

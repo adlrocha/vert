@@ -83,6 +83,9 @@ pub struct ArchState {
     /// Why the repository couldn't be read against its model.
     pub error: Option<String>,
     load: Loader,
+    /// Whether the code or the model changed with another tab on screen,
+    /// so opening this one reads the repository again.
+    pub(super) outdated: bool,
     /// Since when (Unix time) the agent has been describing the
     /// architecture, while it is.
     pub describing: Option<i64>,
@@ -105,8 +108,9 @@ pub struct ArchState {
     pub question: Option<String>,
     /// Since when the agent has been answering a question, while it is.
     pub asking: Option<i64>,
-    /// Questions asked and their answers, oldest first.
-    pub answers: Vec<(String, String)>,
+    /// Questions asked, with the model each was about, and their answers,
+    /// oldest first.
+    pub answers: Vec<(Box<ArchQuestion>, String)>,
     /// Waiting for `y` to replace the committed `.vert/arch.toml`.
     pub confirm_export: bool,
     /// Why the last read of the model failed (`.vert/arch.toml` may be
@@ -164,7 +168,8 @@ pub struct GuardState {
     /// What each badge was worked out for, so an entry whose target moved
     /// (a branch with new commits) is checked again.
     pub(super) checked: HashMap<String, Target>,
-    badge_load: Loader,
+    /// Whether a badge pass is under way.
+    badging: bool,
     /// Checks of diffs under way, as (diff, generation).
     pub(super) checking: HashSet<(u64, u64)>,
     /// Most changes checked for badges in one pass.
@@ -518,6 +523,9 @@ impl App {
     /// Starts reading the repository against its model, unless that is
     /// under way (then it reads again once done).
     pub(super) fn request_arch(&mut self) -> Vec<Effect> {
+        // A read under way may have missed the change: it is followed by
+        // another, so either way the next answer is up to date.
+        self.arch.outdated = false;
         if self.arch.load.request() {
             self.guardrails.arch_read = self.guardrails.next_read();
             vec![Effect::LoadArch]
@@ -542,6 +550,7 @@ impl App {
         if self.tab == Tab::Arch {
             self.request_arch()
         } else {
+            self.arch.outdated = true;
             self.request_model()
         }
     }
@@ -580,7 +589,8 @@ impl App {
             let shown = (a.source != Source::Scan).then_some((&a.model, a.source));
             shown != self.guardrails.model.as_ref().map(|(m, s)| (&**m, *s))
         });
-        if stale && !self.arch.loading() {
+        // Code changed on another tab is read even behind a read under way.
+        if (stale && !self.arch.loading()) || self.arch.outdated {
             return self.request_arch();
         }
         self.auto_describe()
@@ -729,9 +739,10 @@ impl App {
             return Vec::new();
         };
         let model = Arc::clone(model);
-        if entries.is_empty() || !self.guardrails.badge_load.request() {
+        if entries.is_empty() || self.guardrails.badging {
             return Vec::new();
         }
+        self.guardrails.badging = true;
         for e in &entries {
             self.guardrails.checked.insert(e.id.clone(), e.target);
         }
@@ -748,7 +759,7 @@ impl App {
         generation: u64,
         badges: Vec<EntryBadge>,
     ) -> Vec<Effect> {
-        self.guardrails.badge_load.finish();
+        self.guardrails.badging = false;
         // Answers about an older model are dropped; `checked` was cleared
         // with it, so the next pass asks again.
         let badges = if generation == self.guardrails.generation {
@@ -769,7 +780,6 @@ impl App {
         }
         // The next pass, if any change is still without a badge for its
         // target; the candidates are bounded, so this ends.
-        self.guardrails.badge_load = Loader::default();
         self.request_badges(false)
     }
 
@@ -807,13 +817,13 @@ impl App {
     /// The agent answered a question about the architecture.
     pub(super) fn on_arch_answered(
         &mut self,
-        question: String,
+        asked: Box<ArchQuestion>,
         result: Result<String, String>,
     ) -> Vec<Effect> {
         self.arch.asking = None;
         match result {
             Ok(answer) => {
-                self.arch.answers.push((question, answer));
+                self.arch.answers.push((asked, answer));
                 if self.tab == Tab::Arch {
                     let items = self.arch.items();
                     if let Some(i) = items

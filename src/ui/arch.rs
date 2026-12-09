@@ -289,7 +289,10 @@ fn outline_row(app: &App, a: &Analysis, item: ArchItem) -> (String, Style) {
             format!(
                 "Q{} {}",
                 i + 1,
-                app.arch.answers.get(i).map_or("", |(q, _)| q.as_str())
+                app.arch
+                    .answers
+                    .get(i)
+                    .map_or("", |(asked, _)| asked.question.as_str())
             ),
             Style::default().fg(theme::INFO),
         ),
@@ -390,8 +393,6 @@ fn flow_diagram(steps: &[String]) -> Diagram {
     }
 }
 
-/// Builds the right pane: text lines, and the row of each stop, in the
-/// order [`crate::app::arch_stops`] lists them.
 /// Where the detail pane scrolls to from `scroll`, `h` rows high, so the
 /// selected place of `drawn` shows.
 fn scrolled(
@@ -412,7 +413,8 @@ fn scrolled(
 }
 
 /// The detail pane's lines for `item`, `pane` being its width and selected
-/// place, drawn in full in the rows `window`; with the row of each place.
+/// place, drawn in full in the rows `window`; with the row of each stop, in
+/// the order [`crate::app::arch_stops`] lists them.
 fn detail_lines(
     app: &App,
     a: &Analysis,
@@ -482,8 +484,14 @@ fn detail_lines(
         }
         ArchItem::Drift => drift(&mut out, a),
         ArchItem::Question(i) => {
-            if let Some((q, answer)) = app.arch.answers.get(i) {
-                out.asked(q, None);
+            if let Some((asked, answer)) = app.arch.answers.get(i) {
+                out.asked(&asked.question, None);
+                if asked.model != a.model {
+                    out.text(
+                        "The model has changed since this was answered.",
+                        Style::default().fg(theme::WARN),
+                    );
+                }
                 out.blank();
                 for (n, paragraph) in answer.split("\n\n").enumerate() {
                     if n > 0 {

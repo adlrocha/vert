@@ -746,8 +746,8 @@ pub enum Msg {
     ArchExported(Result<String, String>),
     /// The agent answered a question about the architecture.
     ArchAnswered {
-        /// The question.
-        question: String,
+        /// The question, with the model it was asked about.
+        asked: Box<ArchQuestion>,
         /// The answer (sanitized), or why there is none.
         result: Result<String, String>,
     },
@@ -1154,7 +1154,7 @@ impl App {
             Msg::ModelLoaded(result) => self.on_model_loaded(result),
             Msg::ArchBootstrapped(result) => self.on_arch_described(result),
             Msg::ArchExported(result) => self.on_arch_exported(result),
-            Msg::ArchAnswered { question, result } => self.on_arch_answered(question, result),
+            Msg::ArchAnswered { asked, result } => self.on_arch_answered(asked, result),
             Msg::ChangeChecked {
                 key,
                 generation,
@@ -1267,11 +1267,11 @@ impl App {
         }
         // The model changed, or the code the Arch tab shows did.
         if changes.contains(&Change::Arch)
-            || (self.tab == Tab::Arch
-                && self.views.is_empty()
-                && changes.contains(&Change::Workdir))
+            || (self.tab == Tab::Arch && changes.contains(&Change::Workdir))
         {
             effects.extend(self.refresh_arch());
+        } else if changes.contains(&Change::Workdir) {
+            self.arch.outdated = true;
         }
         effects.extend(self.request_worktree());
         if self.branches.loaded {

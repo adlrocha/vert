@@ -2709,13 +2709,28 @@ summary = "Only 16 colours"
         let s = screen(&mut app, 120, 30);
         assert!(s.contains("Replace .vert/arch.toml"), "{s}");
         screen(&mut app, 20, 6);
+        let read = app.arch.analysis.as_ref().expect("read");
+        let asked = Box::new(crate::app::ArchQuestion {
+            model: read.model.clone(),
+            report: read.report.clone(),
+            question: "Why two?".to_owned(),
+        });
         app.arch
             .answers
-            .push(("Why two?".to_owned(), "Because.\n\nReally.".to_owned()));
+            .push((asked, "Because.\n\nReally.".to_owned()));
         app.arch.confirm_export = false;
         select_arch(&mut app, crate::app::ArchItem::Question(0));
         let s = screen(&mut app, 120, 30);
         assert!(s.contains("Because.") && s.contains("Q1 Why two?"), "{s}");
+        assert!(!s.contains("The model has changed"), "{s}");
+        // An answer about a model that has changed since says so.
+        app.arch.answers[0]
+            .0
+            .model
+            .ignore_paths
+            .push("old/**".to_owned());
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("The model has changed since"), "{s}");
     }
 
     #[test]

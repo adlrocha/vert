@@ -328,8 +328,8 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
                 .map(|_| crate::arch::MODEL_PATH.to_owned()),
         ),
         Effect::AskArch(asked) => Msg::ArchAnswered {
-            question: asked.question.clone(),
             result: ask_arch(ctx, &asked),
+            asked,
         },
         Effect::Fix { id, root, request } => fix(ctx, id, root.as_deref(), &request),
         Effect::Remove { worktree, branch } => {
