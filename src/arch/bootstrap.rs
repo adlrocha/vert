@@ -13,11 +13,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::Deserialize;
 
 use super::check::{CheckReport, Checker};
 use super::model::{ArchModel, Boundary, Component, Decision, Flow, Invariant, Matcher, literal};
+use super::{RepoFiles, Settings};
 use crate::ast::{self, FileFacts};
 use crate::explain::agent::{self, Access, Groups};
 use crate::explain::{Explainer, extract_json, snippet};
@@ -604,13 +606,60 @@ fn settle(model: &mut ArchModel, repo: &ast::Repo, files: &[(String, FileFacts)]
     model.boundaries.retain(|b| !broken.contains(&b.id));
 }
 
+/// A repository read to make a model for it: the one path `vert arch init`
+/// and the Arch tab share.
+#[derive(Debug)]
+pub struct Survey {
+    /// The repository's syntax reader.
+    pub repo: ast::Repo,
+    /// What was read of it, with the default ignore list.
+    pub read: RepoFiles,
+    /// The model the files alone suggest.
+    pub skeleton: ArchModel,
+}
+
+impl Survey {
+    /// Reads the repository at `root` and infers its [`skeleton`].
+    ///
+    /// # Errors
+    /// A message when it holds no code vert understands.
+    pub fn of(root: &Path, settings: &Settings) -> Result<Self, String> {
+        let repo = ast::Repo::new(root);
+        let read = super::read_repo(&repo, root, &super::default_ignores()?, settings.max_files);
+        let skeleton = skeleton(&read.files, settings.depth);
+        if skeleton.components.is_empty() {
+            return Err("found no Rust, TypeScript or Go files to model".to_owned());
+        }
+        Ok(Self {
+            repo,
+            read,
+            skeleton,
+        })
+    }
+
+    /// The model `explainer`'s agent makes of it (see [`refine`]).
+    ///
+    /// # Errors
+    /// A message for the user when the agent fails or its answer can't be
+    /// used.
+    pub fn refine(&self, explainer: &Explainer, groups: &Groups) -> Result<ArchModel, String> {
+        refine(
+            explainer,
+            &self.repo,
+            &self.skeleton,
+            &self.read.files,
+            groups,
+        )
+    }
+}
+
 /// Asks `explainer`'s agent, read-only and in the repository, to refine
 /// `skeleton` (see [`prompt`]), and checks its answer ([`from_agent`]).
 /// Documents are budgeted by `--explain-max-diff-kb`.
 ///
 /// # Errors
 /// A message for the user when the agent fails or its answer can't be used.
-pub fn refine(
+fn refine(
     explainer: &Explainer,
     repo: &ast::Repo,
     skeleton: &ArchModel,

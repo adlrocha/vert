@@ -8,8 +8,9 @@
 //! read-only, to describe the architecture; its model is cached, so that
 //! happens once per repository (`g` asks again). `r` reads the code again,
 //! `w` writes the model to `.vert/arch.toml` (never committing it), `a`
-//! asks the agent about the architecture, `⏎` opens the file under the
-//! cursor and `f` fixes the boundary violation under it.
+//! asks the agent about the architecture, `⏎` moves into the detail and
+//! then opens the file under the cursor, and `f` fixes the boundary
+//! violation under it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -58,14 +59,14 @@ pub enum ArchItem {
 
 /// A place the detail pane's cursor stops at: a file and line, and the
 /// violation it shows, if any.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchStop {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchStop<'a> {
     /// The file.
-    pub path: String,
+    pub path: &'a str,
     /// The 1-based line.
     pub line: usize,
     /// The violation it is, on a boundary.
-    pub violation: Option<Violation>,
+    pub violation: Option<&'a Violation>,
 }
 
 /// The Arch tab: the repository read against its model, and what is on
@@ -80,7 +81,9 @@ pub struct ArchState {
     /// Each component's lines of work and recent commits, worked out when
     /// the analysis, the branches or the commits change, not per frame.
     pub activity: BTreeMap<String, Activity>,
-    /// Why the repository couldn't be read against its model.
+    /// Why the last read of the model, or of the repository against it,
+    /// failed (`.vert/arch.toml` may be there and not parse), while the
+    /// analysis on screen is older.
     pub error: Option<String>,
     load: Loader,
     /// Whether the code or the model changed with another tab on screen,
@@ -113,9 +116,6 @@ pub struct ArchState {
     pub answers: Vec<(Box<ArchQuestion>, String)>,
     /// Waiting for `y` to replace the committed `.vert/arch.toml`.
     pub confirm_export: bool,
-    /// Why the last read of the model failed (`.vert/arch.toml` may be
-    /// there and not parse), while the analysis on screen is older.
-    pub load_error: Option<String>,
 }
 
 /// What is going on in a component.
@@ -284,7 +284,7 @@ impl ArchState {
 
     /// Where the detail pane's cursor can stop in the selected item.
     #[must_use]
-    pub fn stops(&self) -> Vec<ArchStop> {
+    pub fn stops(&self) -> Vec<ArchStop<'_>> {
         match (&self.analysis, self.item()) {
             (Some(a), Some(item)) => stops(a, &self.component_files, item),
             _ => Vec::new(),
@@ -313,22 +313,24 @@ fn linked_changes(branches: &[crate::git::branches::Branch]) -> impl Iterator<It
 /// The stops of `item`: a boundary's violations, a component's files, or
 /// the drift seen in a file.
 #[must_use]
-pub fn stops(
-    a: &Analysis,
-    component_files: &BTreeMap<String, Vec<String>>,
+pub fn stops<'a>(
+    a: &'a Analysis,
+    component_files: &'a BTreeMap<String, Vec<String>>,
     item: ArchItem,
-) -> Vec<ArchStop> {
-    let at = |path: &str, line| ArchStop {
-        path: path.to_owned(),
-        line,
-        violation: None,
-    };
+) -> Vec<ArchStop<'a>> {
+    const fn at(path: &str, line: usize) -> ArchStop<'_> {
+        ArchStop {
+            path,
+            line,
+            violation: None,
+        }
+    }
     match item {
         ArchItem::Boundary(i) => a.model.boundaries.get(i).map_or_else(Vec::new, |b| {
             a.report
                 .violations_of(&b.id)
                 .map(|v| ArchStop {
-                    violation: Some(v.clone()),
+                    violation: Some(v),
                     ..at(&v.path, v.line)
                 })
                 .collect()
@@ -585,13 +587,11 @@ impl App {
         let follow_up = self.guardrails.model_load.finish();
         let mut effects = match result {
             Ok(model) => {
-                self.arch.load_error = None;
                 self.arch.error = None;
                 let model = model.map(|(m, s)| (Arc::from(m), s));
                 self.adopt_model(self.guardrails.model_read, model)
             }
             Err(e) => {
-                self.arch.load_error = Some(e.clone());
                 self.arch.error = Some(e);
                 Vec::new()
             }
@@ -669,7 +669,6 @@ impl App {
         let follow_up = self.arch.load.finish();
         let mut effects = match result {
             Ok(a) => {
-                self.arch.load_error = None;
                 // What the files alone suggest is no model to check against.
                 let model =
                     (a.source != Source::Scan).then(|| (Arc::new(a.model.clone()), a.source));
@@ -677,7 +676,6 @@ impl App {
                 self.adopt_model(self.guardrails.arch_read, model)
             }
             Err(e) => {
-                self.arch.load_error = Some(e.clone());
                 self.arch.error = Some(e);
                 Vec::new()
             }
@@ -937,11 +935,12 @@ impl App {
 
     /// `⏎` on a stop: opens its file at its line.
     fn open_arch_stop(&mut self) -> Vec<Effect> {
-        let Some(stop) = self.arch.stops().get(self.arch.target).cloned() else {
+        let stops = self.arch.stops();
+        let Some(stop) = stops.get(self.arch.target) else {
             return Vec::new();
         };
         vec![Effect::OpenFile {
-            path: stop.path,
+            path: stop.path.to_owned(),
             line: u32::try_from(stop.line).unwrap_or(1),
             marks: std::collections::BTreeSet::new(),
             root: None,
@@ -950,18 +949,16 @@ impl App {
 
     /// `f` on a boundary violation: drafts a fix of it in vert's checkout.
     fn fix_violation(&mut self) {
+        let stops = self.arch.stops();
         let violation = (self.arch.pane == Pane::Detail)
-            .then(|| self.arch.stops().get(self.arch.target).cloned())
+            .then(|| stops.get(self.arch.target)?.violation)
             .flatten()
-            .and_then(|s| s.violation)
-            .or_else(|| {
+            .or(match stops.as_slice() {
                 // From the outline, a boundary with one violation fixes it.
-                let stops = self.arch.stops();
-                match stops.as_slice() {
-                    [one] => one.violation.clone(),
-                    _ => None,
-                }
-            });
+                [one] => one.violation,
+                _ => None,
+            })
+            .cloned();
         let Some(v) = violation else {
             self.notice = Some("Select a boundary violation to fix (l for its list)".to_owned());
             return;
@@ -993,7 +990,7 @@ impl App {
         let committed = matches!(self.guardrails.model, Some((_, Source::Committed)));
         if a.source == Source::Committed
             || committed
-            || self.arch.load_error.is_some()
+            || self.arch.error.is_some()
             || self.arch.loading()
             || self.arch.outdated
         {

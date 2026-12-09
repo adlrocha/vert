@@ -33,6 +33,7 @@ allow_components = ["arch", "ast", "git", "support"]
 paths = ["src/fix.rs"]
 role = "Fix prompts for a confined coding agent, and the commit message of its edits"
 owns = ["Fixer", "Request"]
+allow_components = ["arch", "explain", "git", "jobs", "support"]
 
 [components.git]
 paths = ["src/git/**"]

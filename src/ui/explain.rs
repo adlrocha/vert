@@ -9,8 +9,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{Detail, change_style, diagram_rows, legend, scrolled};
-use super::{Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, wrap};
+use super::pane::{self, Detail, change_style, diagram_rows, legend, scrolled};
+use super::{Hints, clock, empty_state, panel, plural, spinner, truncate, wrap};
 use crate::app::{
     ConcernFix, ExplainView, Item, Pane, Status, Unchecked, concern_key, invariant_key, items,
     violation_key,
@@ -294,32 +294,9 @@ fn draw_ready(
             .alignment(Alignment::Right),
         );
     }
-    let inner = block.inner(left);
-    frame.render_widget(block, left);
-    let height = usize::from(inner.height);
-    let offset = v.pos.scrolled(height, outline.len());
-    let w = usize::from(inner.width).saturating_sub(1);
-    let rows: Vec<Line<'_>> = outline
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(height)
-        .map(|(i, it)| {
-            let selected = i == v.pos.selected;
-            let (text, style) = outline_row(e, *it);
-            let style = if selected {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
-            };
-            let line = Line::from(vec![
-                marker(selected),
-                Span::styled(truncate(&text, w), style),
-            ]);
-            highlight(line, selected, w + 1)
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(rows), inner);
+    pane::outline(frame, left, block, (&mut v.pos, outline.len()), |i| {
+        outline_row(e, outline[i])
+    });
 
     let block = panel(v.pane == Pane::Detail).title(format!(" {} ", item_title(e, item)));
     let inner = block.inner(right);

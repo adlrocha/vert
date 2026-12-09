@@ -313,7 +313,7 @@ pub fn notes(root: &Path, max: usize) -> Option<(String, String)> {
 pub fn notes_context(root: &Path, max: usize) -> Option<String> {
     let (name, text) = notes(root, max)?;
     Some(format!(
-        "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
+        "vert has no architecture model of this repository to go by. Its agent notes ({name}) say:\n\n{text}"
     ))
 }
 

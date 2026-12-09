@@ -164,7 +164,7 @@ fn the_outline_and_its_stops_follow_the_model() {
     select(&mut app, ArchItem::Boundary(0));
     let stops = app.arch.stops();
     assert_eq!(stops.len(), 1);
-    assert_eq!((stops[0].path.as_str(), stops[0].line), ("src/app.rs", 1));
+    assert_eq!((stops[0].path, stops[0].line), ("src/app.rs", 1));
     assert!(stops[0].violation.is_some());
     select(&mut app, ArchItem::Drift);
     assert!(
@@ -301,7 +301,7 @@ fn writing_the_model_asks_before_replacing_the_committed_one() {
     assert_eq!(press(&mut app, KeyCode::Char('w')), []);
     assert!(app.arch.confirm_export);
     press(&mut app, KeyCode::Char('n'));
-    assert!(app.arch.load_error.is_some());
+    assert!(app.arch.error.is_some());
     let effects = app.update(Msg::ArchExported(Ok(".vert/arch.toml".to_owned())));
     assert_eq!(effects, [Effect::LoadArch]);
     assert!(
@@ -590,10 +590,10 @@ fn outside_the_arch_tab_only_the_model_is_read() {
     // A model file that stopped parsing is reported.
     press(&mut app, KeyCode::Char('1'));
     app.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
-    assert!(app.arch.load_error.is_some());
+    assert!(app.arch.error.is_some());
     // Mended, nothing is reported any more.
     app.update(Msg::ModelLoaded(Ok(None)));
-    assert_eq!((&app.arch.load_error, &app.arch.error), (&None, &None));
+    assert_eq!(app.arch.error, None);
 }
 
 #[test]

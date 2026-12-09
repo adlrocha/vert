@@ -7,14 +7,12 @@ use std::fmt::Write as _;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{Detail, diagram_rows, legend, scrolled};
-use super::{
-    Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, width, wrap,
-};
+use super::pane::{self, Detail, diagram_rows, legend, scrolled};
+use super::{Hints, clock, empty_state, panel, plural, spinner, truncate, width, wrap};
 use crate::app::{App, ArchItem, ArchState, Pane};
 use crate::arch::check::DriftKind;
 use crate::arch::{Analysis, Source};
@@ -63,35 +61,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         Layout::horizontal([Constraint::Length(outline_w), Constraint::Min(10)]).areas(body);
 
     let block = panel(app.arch.pane == Pane::Outline).title(" Architecture ");
-    let inner = block.inner(left);
-    frame.render_widget(block, left);
-    let height = usize::from(inner.height);
-    let offset = app.arch.pos.scrolled(height, outline.len());
-    let w = usize::from(inner.width).saturating_sub(1);
-    let rows: Vec<Line<'static>> = outline
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(height)
-        .map(|(i, it)| {
-            let selected = i == app.arch.pos.selected;
-            let (text, style) = outline_row(app, a, *it);
-            let style = if selected {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
-            };
-            highlight(
-                Line::from(vec![
-                    marker(selected),
-                    Span::styled(truncate(&text, w), style),
-                ]),
-                selected,
-                w + 1,
-            )
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(rows), inner);
+    let mut pos = app.arch.pos;
+    pane::outline(frame, left, block, (&mut pos, outline.len()), |i| {
+        outline_row(app, a, outline[i])
+    });
+    app.arch.pos = pos;
 
     let block = panel(app.arch.pane == Pane::Detail).title(format!(" {} ", title(a, item)));
     let inner = block.inner(right);

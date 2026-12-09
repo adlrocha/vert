@@ -575,6 +575,11 @@ impl App {
             entry: entry.clone(),
             files: files.to_vec(),
             fresh,
+            model: self
+                .guardrails
+                .model
+                .as_ref()
+                .map(|(m, _)| std::sync::Arc::clone(m)),
         }];
         // Shown while the agent works; the check is instant and offline,
         // and needs a model.
@@ -1383,15 +1388,20 @@ mod tests {
                 files: Vec::new(),
             })
         };
-        // The model came first: both go out together.
+        // The model came first: both go out together, with it, even when
+        // the file has stopped parsing since.
         let mut a = app();
         a.set_explainer(&Ok(pi_for_tests()));
         a.update(Msg::ArchLoaded(Ok(modelled())));
+        a.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
         let effects = press(&mut a, KeyCode::Char('x'));
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::Explain { .. }, Effect::CheckChange { .. }]
+                [
+                    Effect::Explain { model: Some(_), .. },
+                    Effect::CheckChange { .. }
+                ]
             ),
             "{effects:?}"
         );

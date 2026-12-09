@@ -298,7 +298,8 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
             entry,
             files,
             fresh,
-        } => explain(ctx, key, &entry, &files, fresh),
+            model,
+        } => explain(ctx, key, (&entry, &files, model.as_deref()), fresh),
         Effect::Ask(asked) => ask(ctx, &asked),
         Effect::CheckChange {
             key,
@@ -406,8 +407,11 @@ fn check_update(ctx: &Context) -> Option<Msg> {
 fn explain(
     ctx: &Context,
     key: u64,
-    entry: &Entry,
-    files: &[git::diff::FileDiff],
+    (entry, files, model): (
+        &Entry,
+        &[git::diff::FileDiff],
+        Option<&crate::arch::model::ArchModel>,
+    ),
     fresh: bool,
 ) -> Msg {
     let result = ctx
@@ -415,7 +419,7 @@ fn explain(
         .as_ref()
         .ok_or_else(|| "explanations are unavailable".to_owned())
         .and_then(|ex| {
-            let grounding = ground(ctx, entry, files, ex.max_diff_bytes);
+            let grounding = ground(ctx, (entry, files, model), ex.max_diff_bytes);
             ex.explain(
                 (entry, files, grounding.as_ref()),
                 ctx.dir(entry.root.as_deref()),
@@ -429,11 +433,17 @@ fn explain(
 /// What vert can work out about `entry`'s change, whose diff is `files`,
 /// without an agent: the part of the architecture model it touches and
 /// its check against it, or the repository's agent notes when there is no
-/// model. `None` when there is neither, or the checkout can't be read.
+/// model. `model` is the one the app holds, so the agent and the pane go by
+/// the same rules even while `.vert/arch.toml` doesn't parse; without it,
+/// the model is read here. `None` when there is neither, or the checkout
+/// can't be read.
 fn ground(
     ctx: &Context,
-    entry: &Entry,
-    files: &[git::diff::FileDiff],
+    (entry, files, model): (
+        &Entry,
+        &[git::diff::FileDiff],
+        Option<&crate::arch::model::ArchModel>,
+    ),
     notes_budget: usize,
 ) -> Option<Grounding> {
     use crate::arch::guard;
@@ -441,12 +451,16 @@ fn ground(
     let root = git::workdir(&repo).ok()?;
     // vert's own model, as the badges and guardrails use: a linked worktree
     // may have another one checked out.
-    let Ok(Some((model, _))) = load_model(ctx) else {
+    let read = match model {
+        Some(_) => None,
+        None => load_model(ctx).ok().flatten(),
+    };
+    let Some(model) = model.or(read.as_ref().map(|(m, _)| m.as_ref())) else {
         let context = guard::notes_context(&root, notes_budget)?;
         return Some(Grounding { context });
     };
-    let found = check_with(ctx, entry, files, &model);
-    let context = guard::context(&model, files, found.as_ref());
+    let found = check_with(ctx, entry, files, model);
+    let context = guard::context(model, files, found.as_ref());
     Some(Grounding { context })
 }
 
@@ -582,19 +596,7 @@ fn bootstrap(ctx: &Context) -> Result<crate::arch::Analysis, String> {
         .ok_or_else(|| "vert has no cache directory to keep the model in".to_owned())?;
     let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
     let root = git::workdir(&repo).map_err(|e| describe(&e))?;
-    let facts = crate::ast::Repo::new(&root);
-    let files = crate::arch::read_repo(
-        &facts,
-        &root,
-        &crate::arch::default_ignores()?,
-        ctx.arch.max_files,
-    )
-    .files;
-    let skeleton = bootstrap::skeleton(&files, ctx.arch.depth);
-    if skeleton.components.is_empty() {
-        return Err("found no Rust, TypeScript or Go files to describe".to_owned());
-    }
-    let model = bootstrap::refine(explainer, &facts, &skeleton, &files, &ctx.agents)?;
+    let model = bootstrap::Survey::of(&root, &ctx.arch)?.refine(explainer, &ctx.agents)?;
     store
         .put(&cache::fingerprint(repo.commondir()), &model.to_toml())
         .map_err(|e| format!("can't keep the model: {e}"))?;
@@ -1514,7 +1516,7 @@ mod tests {
             }]
         );
         // Explaining grounds the agent in the touched part of the model.
-        let grounding = ground(&c, &wt, &files, 8 * 1024).expect("grounded");
+        let grounding = ground(&c, (&wt, &files, None), 8 * 1024).expect("grounded");
         assert!(grounding.context.contains("pure"), "{}", grounding.context);
         assert!(
             grounding.context.contains("What vert found"),
@@ -1597,10 +1599,17 @@ mod tests {
         wt.root = Some(linked.clone());
         let repo = git::open(&linked).expect("open");
         let files = git::diff::load(&repo, wt.target).expect("diff");
-        let grounding = ground(&ctx(&t), &wt, &files, 8 * 1024).expect("grounded");
+        let grounding = ground(&ctx(&t), (&wt, &files, None), 8 * 1024).expect("grounded");
         let context = &grounding.context;
         assert!(context.contains("pure"), "{context}");
         assert!(!context.contains("theirs"), "{context}");
+        // While vert's own file doesn't parse, the model the app holds is
+        // the one the agent is told about.
+        let held = model_of(&ctx(&t));
+        t.write(crate::arch::MODEL_PATH, "<<<<<<< HEAD\n");
+        assert!(load_model(&ctx(&t)).is_err());
+        let held = ground(&ctx(&t), (&wt, &files, Some(&*held)), 8 * 1024).expect("grounded");
+        assert_eq!(held.context, *context);
     }
 
     #[test]
@@ -1612,11 +1621,11 @@ mod tests {
             .expect("dirty");
         let files = git::diff::load(&t.repo, wt.target).expect("diff");
         assert!(
-            ground(&c, &wt, &files, 8 * 1024).is_none(),
+            ground(&c, (&wt, &files, None), 8 * 1024).is_none(),
             "no model, no notes"
         );
         t.write("AGENTS.md", "Never touch the build.\n");
-        let g = ground(&c, &wt, &files, 8 * 1024).expect("notes");
+        let g = ground(&c, (&wt, &files, None), 8 * 1024).expect("notes");
         assert!(g.context.contains("AGENTS.md") && g.context.contains("Never touch the build"));
     }
 
@@ -1726,6 +1735,7 @@ mod tests {
                     entry: Box::new(entry.clone()),
                     files: files.clone(),
                     fresh: true,
+                    model: None,
                 },
                 c,
             )

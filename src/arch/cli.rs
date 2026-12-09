@@ -373,20 +373,9 @@ fn init(
             "{MODEL_PATH} already exists; pass --force to replace it"
         ));
     }
-    let facts = ast::Repo::new(&root);
-    let read = super::read_repo(
-        &facts,
-        &root,
-        &super::default_ignores()?,
-        settings.max_files,
-    );
-    let files = &read.files;
-    let skeleton = bootstrap::skeleton(files, settings.depth);
-    if skeleton.components.is_empty() {
-        return Err("found no Rust, TypeScript or Go files to model".to_owned());
-    }
+    let survey = bootstrap::Survey::of(&root, settings)?;
     let model = if scan_only {
-        skeleton
+        survey.skeleton.clone()
     } else {
         let explainer = config
             .explainer(std::env::var_os("PATH").as_deref())
@@ -401,7 +390,7 @@ fn init(
         let groups = Groups::default();
         #[cfg(unix)]
         let watching = stop_on_signal(&groups)?;
-        let refined = bootstrap::refine(&explainer, &facts, &skeleton, files, &groups);
+        let refined = survey.refine(&explainer, &groups);
         #[cfg(unix)]
         watching.close();
         groups.stop_all();
@@ -424,7 +413,7 @@ fn init(
         format!("Wrote {MODEL_PATH}")
     };
     let checker = Checker::new(&model).map_err(|e| e.to_string())?;
-    let report = super::check_repo(&checker, &facts, &read);
+    let report = super::check_repo(&checker, &survey.repo, &survey.read);
     emit(
         out,
         &format!(

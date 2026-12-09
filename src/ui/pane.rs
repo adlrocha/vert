@@ -2,10 +2,14 @@
 //! builder with its cursor stops, and diagram drawing. The explanation, its
 //! answers and the Arch tab all use them, so none depends on another.
 
+use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
 
-use super::{marker, truncate, width, wrap};
+use super::{highlight, marker, truncate, width, wrap};
+use crate::app::ListPos;
 use crate::explain::question::Question;
 use crate::explain::{Change, Diagram, Ref, tree};
 use crate::theme;
@@ -195,6 +199,40 @@ impl Detail {
             self.mark_last();
         }
     }
+}
+
+/// Draws the outline pane of a two-pane view in `block`: `len` rows, each
+/// `row`'s text and style, scrolled so `pos`'s selection shows.
+pub(super) fn outline(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    block: Block<'_>,
+    (pos, len): (&mut ListPos, usize),
+    row: impl Fn(usize) -> (String, Style),
+) {
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let height = usize::from(inner.height);
+    let offset = pos.scrolled(height, len);
+    let w = usize::from(inner.width).saturating_sub(1);
+    let rows: Vec<Line<'static>> = (offset..len)
+        .take(height)
+        .map(|i| {
+            let selected = i == pos.selected;
+            let (text, style) = row(i);
+            let style = if selected {
+                style.add_modifier(Modifier::BOLD)
+            } else {
+                style
+            };
+            let line = Line::from(vec![
+                marker(selected),
+                Span::styled(truncate(&text, w), style),
+            ]);
+            highlight(line, selected, w + 1)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
 /// The marker and colour of a node or arrow, by how the change affects it.

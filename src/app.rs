@@ -762,7 +762,8 @@ pub enum Msg {
         key: u64,
         /// The generation of the model it was checked against.
         generation: u64,
-        /// The check, or `None` without a readable checkout.
+        /// The check, or `None` when the change can't be checked (a pull
+        /// request, or an unreadable checkout).
         guard: Option<Box<crate::arch::guard::Guard>>,
     },
     /// Changes were checked for their architecture badges.
@@ -861,6 +862,8 @@ pub enum Effect {
         files: Vec<FileDiff>,
         /// Ask even if an answer is cached.
         fresh: bool,
+        /// The model changes are checked against, once the app has one.
+        model: Option<std::sync::Arc<crate::arch::model::ArchModel>>,
     },
     /// Ask a coding agent a follow-up question about a change it explained.
     Ask(Box<crate::explain::question::Ask>),
