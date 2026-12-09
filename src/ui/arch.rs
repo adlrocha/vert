@@ -12,9 +12,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::pane::{self, Detail, diagram_rows, legend, not_read, scrolled};
-use super::{Hints, clean_style, clock, empty_state, panel, spinner, truncate, width, wrap};
+use super::{
+    Hints, clean_style, clock, count_mark, empty_state, panel, spinner, truncate, width, wrap,
+};
 use crate::app::{App, ArchItem, ArchState, Pane};
 use crate::arch::check::{CheckReport, DriftKind};
+use crate::arch::guard::Count;
 use crate::arch::{Analysis, Source};
 use crate::explain::{Change, Diagram, Edge, Node};
 use crate::labels::plural;
@@ -109,29 +112,20 @@ fn draw_error(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 /// What the check found and how much it read, for the header.
 fn findings(r: &CheckReport) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    if r.violations.is_empty() {
-        out.push(Span::styled(
-            r.clean_claim("no boundary violations"),
-            clean_style(r),
-        ));
+    let counted = |lead: &str, count, n, noun| {
+        let (mark, style) = count_mark(count);
+        Span::styled(format!("{lead}{mark} {}", plural(n, noun)), style)
+    };
+    let mut out = vec![if r.violations.is_empty() {
+        Span::styled(r.clean_claim("no boundary violations"), clean_style(r))
     } else {
-        out.push(Span::styled(
-            format!("⊘ {}", plural(r.violations.len(), "violation")),
-            Style::default().fg(theme::REMOVED),
-        ));
-    }
+        counted("", Count::Violations, r.violations.len(), "violation")
+    }];
     if !r.drift.is_empty() {
-        out.push(Span::styled(
-            format!("  △ {}", plural(r.drift.len(), "drift item")),
-            Style::default().fg(theme::WARN),
-        ));
+        out.push(counted("  ", Count::Drift, r.drift.len(), "drift item"));
     }
     if r.unchecked() > 0 {
-        out.push(Span::styled(
-            format!("  ? {} not read", plural(r.unchecked(), "file")),
-            Style::default().fg(theme::WARN),
-        ));
+        out.push(counted("  ", Count::Unread, r.unchecked(), "unread file"));
     }
     let languages: Vec<String> = r
         .languages

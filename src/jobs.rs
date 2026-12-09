@@ -1605,6 +1605,32 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_checked_against_the_model_sent_not_its_checkout_s() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // Its own model forbids nothing of what its change does.
+        let own = linked.join(crate::arch::MODEL_PATH);
+        let text = std::fs::read_to_string(&own).expect("read");
+        std::fs::write(&own, text.replace("std::fs", "std::net")).expect("write");
+        std::fs::write(linked.join("src/app.rs"), "use std::fs;\npub struct App;\n")
+            .expect("write");
+        let mut there = Entry::blank(Target::WorkingTree);
+        there.root = Some(linked.clone());
+        let c = ctx(&t);
+        let model = model_of(&c);
+        let [b] = badges(&c, std::slice::from_ref(&there), &model)
+            .try_into()
+            .expect("one");
+        assert_eq!(b.badge.expect("checked").violations, 1);
+        let repo = git::open(&linked).expect("open");
+        let files = git::diff::load(&repo, there.target).expect("diff");
+        let guard = check_with(&c, &there, &files, &model).expect("checked");
+        assert_eq!(guard.report.violations.len(), 1);
+    }
+
+    #[test]
     fn a_linked_worktree_s_change_is_explained_with_vert_s_own_model() {
         let t = arch_repo();
         let dir = tempfile::tempdir().expect("tempdir");

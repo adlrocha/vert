@@ -1532,6 +1532,45 @@ impl App {
         self.sync_marks();
     }
 
+    /// A key while something is open over the views and tabs, which takes
+    /// every key; `None` when nothing is. The first one open wins: help,
+    /// then a confirmation of a removal, text being written, the lists and
+    /// prompts drawn over everything, and last the Arch tab's own, whose
+    /// question only shows with no view on top.
+    fn on_modal_key(&mut self, key: &KeyEvent) -> Option<Vec<Effect>> {
+        if self.help {
+            self.help = false;
+            return Some(Vec::new());
+        }
+        if self.branches.confirm.is_some() {
+            let confirmed = matches!(key.code, KeyCode::Char('y' | 'Y'));
+            return Some(self.answer_remove(confirmed));
+        }
+        self.notice = None;
+        if self.fix.draft.is_some() {
+            return Some(self.on_draft_key(key));
+        }
+        if self.ask.draft.is_some() {
+            return Some(self.on_ask_draft_key(key));
+        }
+        if self.branches.collisions.is_some() {
+            return Some(self.on_collisions_key(key));
+        }
+        if matches!(self.views.last(), Some(View::Explain(v)) if v.question.is_some()) {
+            return Some(self.on_question_key(key));
+        }
+        if self.agents.picker.is_some() {
+            return Some(self.on_picker_key(key));
+        }
+        if self.arch.confirm_export {
+            return Some(self.on_export_confirm(key));
+        }
+        if self.views.is_empty() && self.arch.question.is_some() {
+            return Some(self.on_arch_question_key(key));
+        }
+        None
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
@@ -1539,35 +1578,8 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return vec![Effect::Quit];
         }
-        if self.help {
-            self.help = false;
-            return Vec::new();
-        }
-        if self.branches.confirm.is_some() {
-            let confirmed = matches!(key.code, KeyCode::Char('y' | 'Y'));
-            return self.answer_remove(confirmed);
-        }
-        self.notice = None;
-        if self.fix.draft.is_some() {
-            return self.on_draft_key(&key);
-        }
-        if self.ask.draft.is_some() {
-            return self.on_ask_draft_key(&key);
-        }
-        if self.branches.collisions.is_some() {
-            return self.on_collisions_key(&key);
-        }
-        if matches!(self.views.last(), Some(View::Explain(v)) if v.question.is_some()) {
-            return self.on_question_key(&key);
-        }
-        if self.agents.picker.is_some() {
-            return self.on_picker_key(&key);
-        }
-        if self.arch.confirm_export {
-            return self.on_export_confirm(&key);
-        }
-        if self.views.is_empty() && self.arch.question.is_some() {
-            return self.on_arch_question_key(&key);
+        if let Some(effects) = self.on_modal_key(&key) {
+            return effects;
         }
         // Everywhere but where text is typed (search, the name filters).
         let typing = match self.views.last() {

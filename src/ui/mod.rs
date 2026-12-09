@@ -22,6 +22,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Tab, UpdateStatus, View, WatchStatus};
+use crate::arch::guard::Count;
 use crate::theme;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -700,23 +701,29 @@ fn highlight(line: Line<'static>, selected: bool, width: usize) -> Line<'static>
 
 /// An architecture badge as spans: `⊘` violations in the removed colour,
 /// `△` drift in the warning colour, `◇` API changes in the info colour,
-/// `?` files the check couldn't read in the warning colour, each followed by a space; nothing for an empty badge.
+/// `?` files the check couldn't read in the warning colour, each followed
+/// by a space; nothing for an empty badge.
 fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
     badge
         .map(crate::arch::guard::Badge::parts)
         .unwrap_or_default()
         .into_iter()
         .map(|(count, n)| {
-            use crate::arch::guard::Count;
-            let (mark, colour) = match count {
-                Count::Violations => ('⊘', theme::REMOVED),
-                Count::Drift => ('△', theme::WARN),
-                Count::Api => ('◇', theme::INFO),
-                Count::Unread => ('?', theme::WARN),
-            };
-            Span::styled(format!("{mark}{n} "), Style::default().fg(colour))
+            let (mark, style) = count_mark(count);
+            Span::styled(format!("{mark}{n} "), style)
         })
         .collect()
+}
+
+/// The mark of what an architecture check counts, and how it looks.
+fn count_mark(count: Count) -> (char, Style) {
+    let (mark, colour) = match count {
+        Count::Violations => ('⊘', theme::REMOVED),
+        Count::Drift => ('△', theme::WARN),
+        Count::Api => ('◇', theme::INFO),
+        Count::Unread => ('?', theme::WARN),
+    };
+    (mark, Style::default().fg(colour))
 }
 
 /// How [`crate::arch::check::CheckReport::clean_claim`] and its mark look.
@@ -2632,7 +2639,7 @@ summary = "Only 16 colours"
         let s = screen(&mut app, 160, 30);
         for needle in [
             "? no boundary violations in what was read",
-            "? 3 files not read",
+            "? 3 unread files",
             "? pure-app",
             "2 files left out past --arch-max-files",
             "src/link",
