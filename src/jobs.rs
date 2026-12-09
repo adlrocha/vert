@@ -1605,6 +1605,21 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_file_that_cannot_be_read_is_counted_on_the_badge() {
+        let t = arch_repo();
+        std::fs::write(
+            t.path().join("src/app.rs"),
+            b"// caf\xe9\npub struct App;\n",
+        )
+        .expect("write");
+        let [b] = badges_of(&ctx(&t), &Entry::blank(Target::WorkingTree))
+            .try_into()
+            .expect("one");
+        let badge = b.badge.expect("checked");
+        assert_eq!((badge.violations, badge.unread), (0, 1));
+    }
+
+    #[test]
     fn a_change_is_checked_against_the_model_sent_not_its_checkout_s() {
         let t = arch_repo();
         let dir = tempfile::tempdir().expect("tempdir");

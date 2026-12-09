@@ -125,7 +125,12 @@ fn findings(r: &CheckReport) -> Vec<Span<'static>> {
         out.push(counted("  ", Count::Drift, r.drift.len(), "drift item"));
     }
     if r.unchecked() > 0 {
-        out.push(counted("  ", Count::Unread, r.unchecked(), "unread file"));
+        out.push(counted(
+            "  ",
+            Count::Unread,
+            r.unchecked(),
+            "unchecked file",
+        ));
     }
     let languages: Vec<String> = r
         .languages

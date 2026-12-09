@@ -1086,3 +1086,21 @@ fn w_waits_for_the_agent_s_model() {
         "{effects:?}"
     );
 }
+
+#[test]
+fn keys_that_need_the_architecture_say_why_there_is_none() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    let says = |app: &mut App, needle: &str| {
+        for key in ['g', 'a', 'w'] {
+            assert_eq!(press(app, KeyCode::Char(key)), [], "{key}");
+            let notice = app.notice.as_deref().unwrap_or_default();
+            assert!(notice.contains(needle), "{key}: {notice}");
+        }
+    };
+    says(&mut app, "Wait for the architecture");
+    app.update(Msg::ArchLoaded(Err("bad toml".to_owned())));
+    says(&mut app, "r tries again");
+    assert_eq!(press(&mut app, KeyCode::Char('r')), [Effect::LoadArch]);
+    says(&mut app, "Wait for the architecture");
+}

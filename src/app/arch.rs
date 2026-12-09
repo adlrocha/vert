@@ -292,6 +292,16 @@ impl ArchState {
         }
     }
 
+    /// Why a key that needs the architecture does nothing while none is on
+    /// screen: it is being read, or that failed.
+    fn unread_notice(&self) -> String {
+        if self.loading() {
+            "Wait for the architecture to load".to_owned()
+        } else {
+            "The architecture couldn't be read: r tries again".to_owned()
+        }
+    }
+
     /// Whether the repository is being read.
     #[must_use]
     pub const fn loading(&self) -> bool {
@@ -928,9 +938,7 @@ impl App {
         };
         match (key.code, a.pane) {
             // Until the read is done, there may be a model already.
-            (KeyCode::Char('g'), _) if unread => {
-                self.notice = Some("Wait for the architecture to load".to_owned());
-            }
+            (KeyCode::Char('g'), _) if unread => self.notice = Some(self.arch.unread_notice()),
             // With a committed model there is nothing to describe: `g`
             // goes to the top, as everywhere else.
             (KeyCode::Char('g'), _) if !committed => return self.describe(),
@@ -1019,6 +1027,7 @@ impl App {
     /// coming, and a written one would keep it out: it waits for that.
     fn export_arch(&mut self) -> Vec<Effect> {
         let Some(a) = &self.arch.analysis else {
+            self.notice = Some(self.arch.unread_notice());
             return Vec::new();
         };
         if self.arch.describing.is_some() {
@@ -1061,7 +1070,7 @@ impl App {
     /// `a`: starts writing a question about the architecture.
     fn start_arch_question(&mut self) {
         if self.arch.analysis.is_none() {
-            self.notice = Some("Wait for the architecture to load".to_owned());
+            self.notice = Some(self.arch.unread_notice());
         } else if self.arch.asking.is_some() {
             self.notice = Some("The agent is still answering your last question".to_owned());
         } else if let Some(Err(why)) = &self.explain.agent {

@@ -2639,7 +2639,7 @@ summary = "Only 16 colours"
         let s = screen(&mut app, 160, 30);
         for needle in [
             "? no boundary violations in what was read",
-            "? 3 unread files",
+            "? 3 unchecked files",
             "? pure-app",
             "2 files left out past --arch-max-files",
             "src/link",
