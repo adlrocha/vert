@@ -13,6 +13,7 @@ use super::{
 };
 use crate::age::relative;
 use crate::app::{App, PullStatus, Row, RowFilter};
+use crate::git::feed::Entry;
 use crate::git::overlap::{Level, Overlaps};
 use crate::github::Checks;
 use crate::theme;
@@ -120,9 +121,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         .map(|(i, r)| {
             let selected = offset + i == selected;
             let width = usize::from(inner.width);
-            let badge = r
-                .changes()
-                .and_then(|e| app.guardrails.badges.get(&e.id).copied());
+            let badge = |e: Option<&Entry>| {
+                e.and_then(|e| app.guardrails.badges.get(&e.id).copied())
+                    .unwrap_or_default()
+            };
+            let badge = Some(badge(r.dirty()).worst(badge(r.changes())));
             highlight(
                 row(
                     r,

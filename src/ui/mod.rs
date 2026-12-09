@@ -378,7 +378,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Arch",
         &[
             ("h l J K", "outline / detail · scroll"),
-            ("a g r", "ask / describe (no model) / rescan"),
+            ("a g r", "ask / describe (no committed model) / rescan"),
             ("w f", "write .vert/arch.toml / fix"),
         ],
     ),
@@ -2747,6 +2747,50 @@ summary = "Only 16 colours"
         );
         let s = screen(&mut app, 160, 30);
         assert!(s.contains("⊘2 △1 ◇3"), "{s}");
+    }
+
+    #[test]
+    fn a_branch_row_s_badge_covers_its_uncommitted_and_committed_changes() {
+        use crate::git::Target;
+        use crate::git::branches::{Branch, Branches, Worktree};
+        use crate::git::feed::Entry;
+
+        let (_t, mut app) = real_app();
+        let entry = |id: &str| {
+            let mut e = Entry::blank(Target::WorkingTree);
+            e.id = id.to_owned();
+            e.root = Some("/w/agent".into());
+            e
+        };
+        app.update(Msg::Branches(Ok(Branches {
+            base: None,
+            branches: vec![Branch {
+                name: "agent".to_owned(),
+                branch: Some("agent".to_owned()),
+                remote: false,
+                ahead_behind: Some((1, 0)),
+                changes: Some(entry("branch:agent")),
+                worktree: Some(Worktree {
+                    name: "agent".to_owned(),
+                    path: "/w/agent".into(),
+                    current: false,
+                    main: false,
+                    dirty: Some(entry("worktree:agent")),
+                }),
+            }],
+        })));
+        let badge = |violations, api| crate::arch::guard::Badge {
+            violations,
+            drift: 0,
+            api,
+        };
+        let badges = &mut app.guardrails.badges;
+        badges.insert("worktree:agent".to_owned(), badge(1, 2));
+        badges.insert("branch:agent".to_owned(), badge(0, 5));
+        app.branches.filter = crate::app::RowFilter::All;
+        press(&mut app, KeyCode::Char('1'));
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("⊘1 ◇5"), "{s}");
     }
 
     #[test]

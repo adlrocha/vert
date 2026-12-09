@@ -6,7 +6,9 @@
 //! `.vert/arch.toml`; a repository without one gets a model vert infers
 //! ([`bootstrap`]) and keeps in its cache ([`cache`]). [`check`] holds the
 //! code to the model deterministically, from the facts [`crate::ast`]
-//! reads, and [`cli`] runs it as `vert check` and `vert arch`.
+//! reads, and [`cli`] runs it as `vert check` and `vert arch`. [`guard`]
+//! checks one change, for its badge and its explanation, and [`ask`] puts
+//! questions about the model to the user's agent.
 
 pub mod ask;
 pub mod bootstrap;

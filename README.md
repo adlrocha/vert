@@ -107,7 +107,9 @@ in, and what deserves a second look.
   offline in milliseconds and needs no compiler or language server.
   `vert arch init` writes a first model for you. With a model, feed and
   branch rows carry badges: `⊘2` boundary violations, `△1` drift, `◇3`
-  public API changes. See [Architecture checks](#architecture-checks).
+  public API changes. A branch with uncommitted work shows the larger count
+  of its uncommitted and committed changes. See
+  [Architecture checks](#architecture-checks).
 - **Arch tab:** `5` shows the system map, the boundaries with live ✓ and ⊘,
   each component with its dependencies, files and the lines of work
   touching it, the flows and the decisions, so you can find your way round

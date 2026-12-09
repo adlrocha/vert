@@ -277,6 +277,14 @@ impl ArchState {
     }
 }
 
+/// The uncommitted work in worktrees other than vert's own.
+fn linked_changes(branches: &[crate::git::branches::Branch]) -> impl Iterator<Item = &Entry> {
+    branches
+        .iter()
+        .filter_map(|b| b.worktree.as_ref()?.dirty.as_ref())
+        .filter(|e| !e.is_own_worktree())
+}
+
 /// The stops of `item`: a boundary's violations, a component's files, or
 /// the drift seen in a file.
 #[must_use]
@@ -695,40 +703,33 @@ impl App {
     }
 
     /// Asks for the badges of the changes on show that have none for their
-    /// current target: the uncommitted changes (again when `worktree`, as
-    /// they move), the branches, and the newest [`GuardState::max_checks`]
+    /// current target: the uncommitted changes here (again when `worktree`,
+    /// as they move) and in linked worktrees, the branches, and the newest [`GuardState::max_checks`]
     /// commits, at most that many in one pass; the next pass follows when
     /// one is done.
     pub(super) fn request_badges(&mut self, worktree: bool) -> Vec<Effect> {
-        if !self.guardrails.modelled() {
+        let Some((model, _)) = &self.guardrails.model else {
             return Vec::new();
-        }
+        };
+        let model = Arc::clone(model);
         if worktree && let Some(w) = &self.feed.worktree {
             self.guardrails.checked.remove(&w.id);
         }
         // Uncommitted work, then every line of work, then only the newest
         // commits: older history is never checked.
+        let branches = &self.branches.list.branches;
         let candidates = self
             .feed
             .worktree
             .iter()
-            .chain(
-                self.branches
-                    .list
-                    .branches
-                    .iter()
-                    .filter_map(|b| b.changes.as_ref()),
-            )
+            .chain(linked_changes(branches))
+            .chain(branches.iter().filter_map(|b| b.changes.as_ref()))
             .chain(self.feed.commits.iter().take(self.guardrails.max_checks));
         let entries: Vec<Entry> = candidates
             .filter(|e| self.guardrails.checked.get(&e.id) != Some(&e.target))
             .take(self.guardrails.max_checks)
             .map(Entry::without_files)
             .collect();
-        let Some((model, _)) = &self.guardrails.model else {
-            return Vec::new();
-        };
-        let model = Arc::clone(model);
         if entries.is_empty() || self.guardrails.badging {
             return Vec::new();
         }
@@ -741,6 +742,20 @@ impl App {
             model,
             generation: self.guardrails.generation,
         }]
+    }
+
+    /// The branch list is about to become `new`: uncommitted work in linked
+    /// worktrees that differs there is checked again, since its target
+    /// stays the same however much it changes.
+    pub(super) fn recheck_linked(&mut self, new: &[crate::git::branches::Branch]) {
+        let old: HashMap<&str, &Entry> = linked_changes(&self.branches.list.branches)
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+        for e in linked_changes(new) {
+            if old.get(e.id.as_str()) != Some(&e) {
+                self.guardrails.checked.remove(&e.id);
+            }
+        }
     }
 
     /// Badges came for some changes.
@@ -849,6 +864,7 @@ impl App {
             .analysis
             .as_ref()
             .is_some_and(|a| a.source == Source::Committed);
+        let unread = self.arch.analysis.is_none();
         let a = &mut self.arch;
         let half = isize::try_from(half_page(a.height)).unwrap_or(1);
         let bottom = max_scroll(a.rows, a.height);
@@ -856,6 +872,10 @@ impl App {
             a.scroll = a.scroll.saturating_add_signed(delta).min(bottom);
         };
         match (key.code, a.pane) {
+            // Until the read is done, there may be a model already.
+            (KeyCode::Char('g'), _) if unread => {
+                self.notice = Some("Wait for the architecture to load".to_owned());
+            }
             // With a committed model there is nothing to describe: `g`
             // goes to the top, as everywhere else.
             (KeyCode::Char('g'), _) if !committed => return self.describe(),

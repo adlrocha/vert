@@ -87,8 +87,8 @@ pub struct ExplainView {
     pub rows: usize,
     /// A follow-up question being written.
     pub question: Option<String>,
-    /// Concerns marked to fix together, by [`concern_key`], so a mark stays
-    /// with its concern when an explanation asked again reorders them.
+    /// Concerns and guardrails marked to fix together, by their keys in
+    /// [`super::fix::Concerns`], so a mark stays with its own when an explanation asked again reorders them.
     pub marked: BTreeSet<String>,
     /// The explanation being asked again (`r`), while the change as it is
     /// now loads.
@@ -383,7 +383,8 @@ pub struct ExplainState {
     reloads: u64,
     /// The last explain view left, to come back to where it was.
     pub(super) parked: Option<Box<ExplainView>>,
-    /// Fixes asked for concerns, by [`diff_key`] and [`concern_key`].
+    /// Fixes asked for concerns and guardrails, by [`diff_key`] and their
+    /// keys in [`super::fix::Concerns`].
     fixes: HashMap<u64, BTreeMap<String, ConcernFix>>,
 }
 
@@ -434,14 +435,15 @@ impl ExplainState {
         self.start_question(key, now);
     }
 
-    /// The fixes asked for concerns of the diff `key`, by concern.
+    /// The fixes asked for concerns and guardrails of the diff `key`, by
+    /// their keys in [`super::fix::Concerns`].
     #[must_use]
     pub fn concern_fixes(&self, key: u64) -> Option<&BTreeMap<String, ConcernFix>> {
         self.fixes.get(&key)
     }
 
-    /// The fix asked for the concern of the diff `key` whose
-    /// [`concern_key`] is `concern`, if any.
+    /// The fix asked for the concern or guardrail of the diff `key` whose key
+    /// in [`super::fix::Concerns`] is `concern`, if any.
     #[must_use]
     pub fn concern_fix(&self, key: u64, concern: &str) -> Option<&ConcernFix> {
         self.fixes.get(&key)?.get(concern)

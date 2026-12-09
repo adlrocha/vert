@@ -41,9 +41,10 @@ pub const EXPLAIN_HINTS: Hints = &[
 /// to fix, and how a fix asked for it went.
 #[derive(Debug, Clone, Copy)]
 pub struct ConcernMarks<'a> {
-    /// Concerns marked with `space`.
+    /// Concerns and guardrails marked with `space`.
     pub marked: &'a BTreeSet<String>,
-    /// Fixes asked for concerns of this diff, by [`concern_key`].
+    /// Fixes asked for concerns and guardrails of this diff, by their keys
+    /// in [`crate::app::Concerns`].
     pub fixes: Option<&'a BTreeMap<String, ConcernFix>>,
     /// The time now (Unix seconds), for how long a fix has run.
     pub now: i64,

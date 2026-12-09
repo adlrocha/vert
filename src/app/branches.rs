@@ -551,6 +551,7 @@ impl App {
             Ok(list) => {
                 let selected = self.branches.selected_key();
                 let stale = list != self.branches.list || self.branches.overlaps.unchecked > 0;
+                self.recheck_linked(&list.branches);
                 self.branches.list = list;
                 self.branches.loaded = true;
                 self.branches.error = None;
@@ -558,7 +559,7 @@ impl App {
                 self.refresh_activity();
                 effects.extend(self.refresh_open_detail());
                 effects.extend(self.reload_files(true));
-                // Branch tips that moved get new badges.
+                // Branch tips and worktrees that moved get new badges.
                 effects.extend(self.request_badges(false));
                 if stale {
                     effects.extend(self.request_overlaps());

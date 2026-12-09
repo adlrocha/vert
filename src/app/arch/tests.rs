@@ -860,3 +860,77 @@ fn export(model: &ArchModel, replace: bool) -> Effect {
         replace,
     }
 }
+
+#[test]
+fn g_waits_for_the_first_read() {
+    let mut app = app(true);
+    assert_eq!(press(&mut app, KeyCode::Char('5')), [Effect::LoadArch]);
+    assert_eq!(press(&mut app, KeyCode::Char('g')), [], "no agent run");
+    assert!(app.arch.describing.is_none());
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Wait for the architecture"))
+    );
+}
+
+#[test]
+fn uncommitted_work_in_linked_worktrees_is_checked_as_it_changes() {
+    let mut app = app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    let list = |time: i64| {
+        let mut dirty = Entry::blank(Target::WorkingTree);
+        dirty.id = "worktree:agent".to_owned();
+        dirty.root = Some("/w/agent".into());
+        dirty.time = time;
+        let checkout = |name: &str, dirty| crate::git::branches::Branch {
+            name: name.to_owned(),
+            branch: None,
+            remote: false,
+            ahead_behind: None,
+            changes: None,
+            worktree: Some(crate::git::branches::Worktree {
+                name: name.to_owned(),
+                path: format!("/w/{name}").into(),
+                current: name == "here",
+                main: name == "here",
+                dirty: Some(dirty),
+            }),
+        };
+        Msg::Branches(Ok(crate::git::branches::Branches {
+            base: None,
+            // vert's own checkout is the feed's to check.
+            branches: vec![
+                checkout("here", Entry::uncommitted()),
+                checkout("agent", dirty),
+            ],
+        }))
+    };
+    let asked = |effects: &[Effect]| -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::CheckEntries { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    assert_eq!(asked(&app.update(list(1))), ["worktree:agent"]);
+    app.update(checked(&app, Vec::new()));
+    assert!(asked(&app.update(list(1))).is_empty(), "nothing changed");
+    assert_eq!(asked(&app.update(list(2))), ["worktree:agent"], "edited");
+    // Edited again while that pass runs: its answer is out of date, and
+    // one more pass follows it.
+    assert_eq!(asked(&app.update(list(3))), [] as [String; 0]);
+    let late = EntryBadge {
+        id: "worktree:agent".to_owned(),
+        target: Target::WorkingTree,
+        badge: Some(Badge::default()),
+    };
+    let effects = app.update(checked(&app, vec![late]));
+    assert_eq!(asked(&effects), ["worktree:agent"]);
+    assert!(!app.guardrails.badges.contains_key("worktree:agent"));
+}

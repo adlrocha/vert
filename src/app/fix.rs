@@ -29,8 +29,10 @@ use crate::git::feed::Entry;
 use crate::git::short_id;
 use crate::highlight::sanitize;
 
-/// The concerns of one explained diff a fix is about: the diff's key and
-/// each concern's [`concern_key`].
+/// What a fix of one explained diff is about: the diff's key, and the key of
+/// each concern ([`concern_key`]) or guardrail ([`super::violation_key`],
+/// [`super::invariant_key`]). Marks and the status of fixes use these keys
+/// too; the three kinds never collide.
 pub type Concerns = (u64, Vec<String>);
 
 /// What a concern's fix status is kept by: its text and the code it points
@@ -60,7 +62,7 @@ pub fn concern_key(note: &Note) -> String {
     })
 }
 
-/// How the fix asked for a concern went.
+/// How the fix asked for a concern or guardrail went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConcernFix {
     /// The agent is working on it, since this Unix time.

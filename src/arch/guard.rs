@@ -2,7 +2,7 @@
 //! the diff-scoped [`CheckReport`], the structural delta, and the new
 //! dependencies between components it adds. The TUI shows it as badges
 //! (see [`Badge`]) and at the top of an explanation, and the explanation
-//! prompt gets the part of the model the change touches ([`slice`]) with
+//! prompt gets the part of the model the change touches ([`slice()`]) with
 //! these facts ([`facts`]), so the agent doesn't spend tokens finding them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +53,25 @@ impl Badge {
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.violations == 0 && self.drift == 0 && self.api == 0
+    }
+
+    /// The larger of each count: what a row shows for a line of work with
+    /// both uncommitted and committed changes, so that neither hides the
+    /// other and a file in both isn't counted twice.
+    ///
+    /// ```
+    /// use vert::arch::guard::Badge;
+    /// let dirty = Badge { violations: 1, drift: 0, api: 1 };
+    /// let committed = Badge { violations: 0, drift: 2, api: 3 };
+    /// assert_eq!(dirty.worst(committed), Badge { violations: 1, drift: 2, api: 3 });
+    /// ```
+    #[must_use]
+    pub fn worst(self, other: Self) -> Self {
+        Self {
+            violations: self.violations.max(other.violations),
+            drift: self.drift.max(other.drift),
+            api: self.api.max(other.api),
+        }
     }
 
     /// Its non-zero counts, each with what it counts, in display order;
