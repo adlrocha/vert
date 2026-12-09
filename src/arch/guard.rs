@@ -290,6 +290,28 @@ pub fn notes(root: &Path, max: usize) -> Option<(String, String)> {
     })
 }
 
+/// What an explanation's prompt says of the architecture without a model:
+/// the agent notes, if any, cut to `max` bytes.
+#[must_use]
+pub fn notes_context(root: &Path, max: usize) -> Option<String> {
+    let (name, text) = notes(root, max)?;
+    Some(format!(
+        "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
+    ))
+}
+
+/// What an explanation's prompt says of the architecture: the part of
+/// `model` the diff `files` touches, and what the check `found` in it.
+#[must_use]
+pub fn context(model: &ArchModel, files: &[FileDiff], found: Option<&Guard>) -> String {
+    let mut out = slice(model, &touched(model, files));
+    if let Some(found) = found {
+        out.push_str("\nWhat vert found in the change:\n");
+        out.push_str(&facts(found));
+    }
+    out
+}
+
 /// `text` on one line.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

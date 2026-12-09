@@ -558,6 +558,7 @@ impl App {
         let mut effects = match result {
             Ok(model) => {
                 self.arch.load_error = None;
+                self.arch.error = None;
                 let model = model.map(|(m, s)| (Arc::from(m), s));
                 self.adopt_model(self.guardrails.model_read, model)
             }
@@ -959,7 +960,10 @@ impl App {
             self.arch.confirm_export = true;
             return Vec::new();
         }
-        vec![Effect::ExportArch(Box::new(a.model.clone()))]
+        vec![Effect::ExportArch {
+            model: Box::new(a.model.clone()),
+            replace: false,
+        }]
     }
 
     /// Keys while asked whether to replace `.vert/arch.toml`.
@@ -967,7 +971,10 @@ impl App {
         self.arch.confirm_export = false;
         match (key.code, &self.arch.analysis) {
             (KeyCode::Char('y' | 'Y'), Some(a)) => {
-                vec![Effect::ExportArch(Box::new(a.model.clone()))]
+                vec![Effect::ExportArch {
+                    model: Box::new(a.model.clone()),
+                    replace: true,
+                }]
             }
             _ => Vec::new(),
         }

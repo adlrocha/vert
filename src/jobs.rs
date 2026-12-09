@@ -320,13 +320,9 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::LoadArch => Msg::ArchLoaded(analyze(ctx).map(Box::new)),
         Effect::LoadModel => Msg::ModelLoaded(load_model(ctx)),
         Effect::BootstrapArch => Msg::ArchBootstrapped(bootstrap(ctx).map(Box::new)),
-        Effect::ExportArch(model) => Msg::ArchExported(
-            git::open(&ctx.workdir)
-                .map_err(|e| describe(&e))
-                .and_then(|repo| git::workdir(&repo).map_err(|e| describe(&e)))
-                .and_then(|root| crate::arch::write(&root, &model))
-                .map(|_| crate::arch::MODEL_PATH.to_owned()),
-        ),
+        Effect::ExportArch { model, replace } => {
+            Msg::ArchExported(export_arch(ctx, &model, replace))
+        }
         Effect::AskArch(asked) => Msg::ArchAnswered {
             result: ask_arch(ctx, &asked),
             asked,
@@ -444,17 +440,11 @@ fn ground(
     // vert's own model, as the badges and guardrails use: a linked worktree
     // may have another one checked out.
     let Ok(Some((model, _))) = load_model(ctx) else {
-        return guard::notes(&root, notes_budget).map(|(name, text)| Grounding {
-            context: format!(
-                "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
-            ),
-        });
+        let context = guard::notes_context(&root, notes_budget)?;
+        return Some(Grounding { context });
     };
-    let mut context = guard::slice(&model, &guard::touched(&model, files));
-    if let Some(found) = check_change(&repo, &root, entry, files, &model) {
-        context.push_str("\nWhat vert found in the change:\n");
-        context.push_str(&guard::facts(&found));
-    }
+    let found = check_change(&repo, &root, entry, files, &model);
+    let context = guard::context(&model, files, found.as_ref());
     Some(Grounding { context })
 }
 
@@ -536,6 +526,22 @@ fn badges(
             badge: badge(e),
         })
         .collect()
+}
+
+/// Writes `model` to `.vert/arch.toml` and returns that path. A file
+/// already there is kept unless `replace`: the app may not have seen it.
+fn export_arch(
+    ctx: &Context,
+    model: &crate::arch::model::ArchModel,
+    replace: bool,
+) -> Result<String, String> {
+    let path = crate::arch::MODEL_PATH;
+    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    if !replace && root.join(path).exists() {
+        return Err(format!("{path} exists now; r on the Arch tab reads it"));
+    }
+    crate::arch::write(&root, model).map(|_| path.to_owned())
 }
 
 /// Reads the architecture model alone, without the repository.
@@ -1589,11 +1595,18 @@ mod tests {
         let Some(Msg::ArchLoaded(Ok(a))) = run(Effect::LoadArch, &c) else {
             panic!("loaded")
         };
-        let Some(Msg::ArchExported(Ok(path))) =
-            run(Effect::ExportArch(Box::new(a.model.clone())), &c)
-        else {
+        let export = |replace| Effect::ExportArch {
+            model: Box::new(a.model.clone()),
+            replace,
+        };
+        let Some(Msg::ArchExported(Ok(path))) = run(export(true), &c) else {
             panic!("exported")
         };
+        // Without a yes, a file that is there stays.
+        let Some(Msg::ArchExported(Err(why))) = run(export(false), &c) else {
+            panic!("kept")
+        };
+        assert!(why.contains("exists now"), "{why}");
         assert_eq!(path, crate::arch::MODEL_PATH);
         let written = std::fs::read_to_string(t.path().join(path)).expect("written");
         assert!(written.contains("[components.app]"), "{written}");

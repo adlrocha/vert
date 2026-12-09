@@ -218,8 +218,7 @@ fn draw_summary(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(theme::INFO),
         ));
     }
-    let used: usize = second.iter().map(|s| width(&s.content)).sum();
-    if used > room {
+    if super::spans_width(&second) > room {
         let text: String = second.iter().map(|s| s.content.as_ref()).collect();
         second = vec![Span::raw(truncate(&text, room))];
     }
@@ -319,10 +318,30 @@ fn title(a: &Analysis, item: ArchItem) -> String {
     }
 }
 
-/// The system map: one box per component, one arrow per dependency, an
-/// undeclared one marked as changed and a forbidden one as removed.
-#[must_use]
-pub fn system_map(a: &Analysis) -> Diagram {
+/// How a dependency between components stands against the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Nothing is said against it.
+    Fine,
+    /// The component's `allow_components` doesn't list it.
+    Undeclared,
+    /// A boundary forbids it.
+    Forbidden,
+}
+
+impl Standing {
+    fn style(self) -> Style {
+        match self {
+            Self::Fine => theme::muted(),
+            Self::Undeclared => Style::default().fg(theme::WARN),
+            Self::Forbidden => Style::default().fg(theme::REMOVED),
+        }
+    }
+}
+
+/// The system map: one box per component and one arrow per dependency, with
+/// how each arrow stands against the model.
+fn system_map(a: &Analysis) -> (Diagram, Vec<Standing>) {
     let names: Vec<&String> = a.model.components.keys().collect();
     let index = |n: &str| names.iter().position(|c| c.as_str() == n);
     let nodes = names
@@ -333,7 +352,7 @@ pub fn system_map(a: &Analysis) -> Diagram {
             refs: Vec::new(),
         })
         .collect();
-    let edges = a
+    let (edges, standings) = a
         .report
         .component_edges
         .iter()
@@ -348,26 +367,29 @@ pub fn system_map(a: &Analysis) -> Diagram {
                     && d.from.as_deref() == Some(e.from.as_str())
                     && d.to.as_deref() == Some(e.to.as_str())
             });
-            Some(Edge {
+            let edge = Edge {
                 from: index(&e.from)?,
                 to: index(&e.to)?,
                 label: plural(e.count, "import"),
-                change: if forbidden {
-                    Change::Removed
-                } else if undeclared {
-                    Change::Changed
-                } else {
-                    Change::Same
-                },
-            })
+                change: Change::Same,
+            };
+            let standing = if forbidden {
+                Standing::Forbidden
+            } else if undeclared {
+                Standing::Undeclared
+            } else {
+                Standing::Fine
+            };
+            Some((edge, standing))
         })
-        .collect();
-    Diagram {
+        .unzip();
+    let map = Diagram {
         kind: "components".to_owned(),
         title: String::new(),
         nodes,
         edges,
-    }
+    };
+    (map, standings)
 }
 
 /// A flow as a chain of its steps.
@@ -409,13 +431,14 @@ fn detail_lines(
         ArchItem::Map => {
             out.heading("Components and what they depend on");
             out.blank();
-            diagram_rows(&mut out, &system_map(a));
+            let (map, standings) = system_map(a);
+            diagram_rows(&mut out, &map, |i| standings[i].style());
             out.blank();
             legend(
                 &mut out,
                 &[
-                    (Change::Changed, "not declared"),
-                    (Change::Removed, "forbidden"),
+                    ("▶", Standing::Undeclared.style(), "not declared"),
+                    ("▶", Standing::Forbidden.style(), "forbidden"),
                 ],
             );
             if a.source == Source::Scan {
@@ -452,7 +475,7 @@ fn detail_lines(
                     out.text(&f.summary, theme::text());
                     out.blank();
                 }
-                diagram_rows(&mut out, &flow_diagram(&f.steps));
+                diagram_rows(&mut out, &flow_diagram(&f.steps), |_| theme::muted());
             }
         }
         ArchItem::Decisions => {

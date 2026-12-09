@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{Detail, diagram_rows, legend, scrolled};
+use super::pane::{Detail, change_style, diagram_rows, legend, scrolled};
 use super::{Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, wrap};
 use crate::app::{
     ConcernFix, ExplainView, Item, Pane, Status, concern_key, invariant_key, items, violation_key,
@@ -715,14 +715,18 @@ fn diagram(out: &mut Detail, d: &Diagram) {
         out.text(&d.title, theme::muted());
     }
     out.blank();
-    diagram_rows(out, d);
+    diagram_rows(out, d, |i| change_style(d.edges[i].change).1);
     out.blank();
+    let mark = |change, word| {
+        let (mark, style) = change_style(change);
+        (mark, style.remove_modifier(Modifier::CROSSED_OUT), word)
+    };
     legend(
         out,
         &[
-            (Change::Added, "added"),
-            (Change::Changed, "changed"),
-            (Change::Removed, "removed"),
+            mark(Change::Added, "added"),
+            mark(Change::Changed, "changed"),
+            mark(Change::Removed, "removed"),
         ],
     );
 }

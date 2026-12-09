@@ -880,7 +880,12 @@ pub enum Effect {
     /// its model.
     BootstrapArch,
     /// Write this model to `.vert/arch.toml`.
-    ExportArch(Box<crate::arch::model::ArchModel>),
+    ExportArch {
+        /// The model.
+        model: Box<crate::arch::model::ArchModel>,
+        /// Whether a file already there may be replaced: the user said so.
+        replace: bool,
+    },
     /// Ask the agent a question about the architecture.
     AskArch(Box<ArchQuestion>),
     /// Check a change's diff against the architecture model.

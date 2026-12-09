@@ -278,19 +278,13 @@ fn writing_the_model_asks_before_replacing_the_committed_one() {
     assert_eq!(press(&mut app, KeyCode::Char('n')), []);
     assert!(!app.arch.confirm_export);
     press(&mut app, KeyCode::Char('w'));
-    assert_eq!(
-        press(&mut app, KeyCode::Char('y')),
-        [Effect::ExportArch(Box::new(model.clone()))]
-    );
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [export(&model, true)]);
     // A cached model is written at once.
     if let Some(a) = app.arch.analysis.as_mut() {
         a.source = Source::Cached;
     }
     app.guardrails.model = Some((Arc::new(model.clone()), Source::Cached));
-    assert_eq!(
-        press(&mut app, KeyCode::Char('w')),
-        [Effect::ExportArch(Box::new(model.clone()))]
-    );
+    assert_eq!(press(&mut app, KeyCode::Char('w')), [export(&model, false)]);
     // Unless the file may have come since: something changed unread, or
     // the model alone was read and is the committed one now.
     app.arch.outdated = true;
@@ -597,6 +591,9 @@ fn outside_the_arch_tab_only_the_model_is_read() {
     press(&mut app, KeyCode::Char('1'));
     app.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
     assert!(app.arch.load_error.is_some());
+    // Mended, nothing is reported any more.
+    app.update(Msg::ModelLoaded(Ok(None)));
+    assert_eq!((&app.arch.load_error, &app.arch.error), (&None, &None));
 }
 
 #[test]
@@ -855,4 +852,11 @@ fn leaving_search_for_the_arch_tab_catches_up() {
     app.update(Msg::Changed([Change::Workdir].into()));
     assert!(press(&mut app, KeyCode::Esc).contains(&Effect::LoadArch));
     assert_eq!(app.tab, Tab::Arch);
+}
+
+fn export(model: &ArchModel, replace: bool) -> Effect {
+    Effect::ExportArch {
+        model: Box::new(model.clone()),
+        replace,
+    }
 }

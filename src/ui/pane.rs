@@ -212,17 +212,14 @@ pub(super) fn change_style(change: Change) -> (&'static str, Style) {
     }
 }
 
-/// The legend under a diagram: what each mark means, then `↺`.
-pub(super) fn legend(out: &mut Detail, marks: &[(Change, &str)]) {
+/// The legend under a diagram: what each mark, in its style, means, then
+/// `↺`.
+pub(super) fn legend(out: &mut Detail, marks: &[(&'static str, Style, &str)]) {
     let legend: Vec<Span<'static>> = marks
         .iter()
-        .flat_map(|(c, word)| {
-            let (mark, style) = change_style(*c);
+        .flat_map(|(mark, style, word)| {
             [
-                Span::styled(
-                    mark.to_owned(),
-                    style.remove_modifier(Modifier::CROSSED_OUT),
-                ),
+                Span::styled(*mark, *style),
                 Span::styled(format!(" {word}   "), theme::muted()),
             ]
         })
@@ -231,12 +228,13 @@ pub(super) fn legend(out: &mut Detail, marks: &[(Change, &str)]) {
     out.push(legend);
 }
 
-/// The rows of a diagram, as a tree of arrows (see [`tree::layout`]).
-pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram) {
+/// The rows of a diagram, as a tree of arrows (see [`tree::layout`]), each
+/// arrow in the style `edge_style` gives its index in [`Diagram::edges`].
+pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram, edge_style: impl Fn(usize) -> Style) {
     for row in tree::layout(d) {
         let node = &d.nodes[row.node];
         let arrow = row.edge.map(|i| &d.edges[i]);
-        let (_, arrow_style) = change_style(arrow.map_or(Change::Same, |a| a.change));
+        let arrow_style = row.edge.map_or_else(theme::muted, &edge_style);
         let (mark, style) = change_style(node.change);
         if row.chained {
             // The only arrow out of the node above runs straight down.
@@ -273,7 +271,7 @@ pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram) {
         if let Some(a) = arrow.filter(|a| !a.label.is_empty() && !row.chained) {
             spans.push(Span::styled(format!("  {}", a.label), arrow_style));
         }
-        let used: usize = spans.iter().map(|s| width(&s.content)).sum();
+        let used = super::spans_width(&spans);
         if used > out.width {
             let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
             spans = vec![Span::styled(truncate(&text, out.width), label_style)];
