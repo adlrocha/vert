@@ -295,8 +295,6 @@ impl<'m> Checker<'m> {
         out
     }
 
-    /// The component an import resolved to `target` (a file, or a
-    /// package directory) points into.
     /// The component a resolved import `target` (a file or directory)
     /// points into.
     #[must_use]

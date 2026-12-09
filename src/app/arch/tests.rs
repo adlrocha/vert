@@ -288,8 +288,14 @@ fn writing_the_model_asks_before_replacing_the_committed_one() {
     }
     assert_eq!(
         press(&mut app, KeyCode::Char('w')),
-        [Effect::ExportArch(Box::new(model))]
+        [Effect::ExportArch(Box::new(model.clone()))]
     );
+    // A model file that stopped parsing is still asked about.
+    app.update(Msg::ArchLoaded(Err("invalid .vert/arch.toml".to_owned())));
+    assert_eq!(press(&mut app, KeyCode::Char('w')), []);
+    assert!(app.arch.confirm_export);
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.arch.load_error.is_some());
     let effects = app.update(Msg::ArchExported(Ok(".vert/arch.toml".to_owned())));
     assert_eq!(effects, [Effect::LoadArch]);
     assert!(
@@ -495,6 +501,18 @@ fn only_the_newest_commits_get_badges_a_pass_at_a_time() {
     assert_eq!(ids, ["c0", "c1"]);
     // Both newest commits are done: older history is never checked.
     assert_eq!(app.update(Msg::EntriesChecked(Vec::new())), []);
+}
+
+#[test]
+fn badges_go_when_the_model_they_were_worked_out_against_does() {
+    let mut app = app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    app.arch.badges.insert("c0".to_owned(), Badge::default());
+    // `.vert/arch.toml` deleted: the files alone describe the repository.
+    let (_s, scan) = analysis(None);
+    app.update(Msg::ArchLoaded(Ok(scan)));
+    assert!(app.arch.badges.is_empty());
 }
 
 #[test]

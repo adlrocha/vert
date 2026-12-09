@@ -331,7 +331,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("J K", "scroll"),
             ("a", "ask a follow-up question"),
             ("r", "explain it as it is now"),
-            ("space", "mark a concern to fix"),
+            ("space", "mark a concern or guardrail to fix"),
             ("f", "fix marked, else selected"),
             ("c", "see the last fix"),
         ],

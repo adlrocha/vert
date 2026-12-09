@@ -174,7 +174,7 @@ pub struct Config {
     /// How many of the newest commits get ⊘ △ ◇ architecture badges, and
     /// the most changes (uncommitted work, branches, those commits)
     /// checked against the model in one pass.
-    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, global = true, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_checks: u32,
 }
 
@@ -672,6 +672,9 @@ mod tests {
 
         let pr = Config::parse_from(["vert", "pr", "12"]);
         assert_eq!(pr.start(), Ok(Some(Start::Pull(12))));
+        // Every option works after the subcommand, the badge cap too.
+        let capped = Config::parse_from(["vert", "pr", "12", "--arch-max-checks", "5"]);
+        assert_eq!(capped.arch_max_checks, 5);
         assert_eq!(pr.repo_path(), Path::new("."));
         // Options and the repository path work after the subcommand too.
         let pr = Config::parse_from(["vert", "pr", "12", "../app", "--limit", "7"]);

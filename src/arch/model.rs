@@ -70,6 +70,24 @@ pub const DEFAULT_IGNORE: [&str; 13] = [
     "**/*.d.ts",
 ];
 
+/// Whether `path` is test code by [`TEST_PATHS`], the one rule for it.
+///
+/// ```
+/// assert!(vert::arch::model::is_test_path("src/app/tests.rs"));
+/// assert!(!vert::arch::model::is_test_path("src/app.rs"));
+/// ```
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    static TESTS: std::sync::LazyLock<Option<GlobSet>> = std::sync::LazyLock::new(|| {
+        let mut b = GlobSetBuilder::new();
+        for p in TEST_PATHS {
+            b.add(glob(p).ok()?);
+        }
+        b.build().ok()
+    });
+    TESTS.as_ref().is_some_and(|set| set.is_match(path))
+}
+
 /// Test code, which boundaries skip unless they set `include_tests`.
 pub const TEST_PATHS: [&str; 7] = [
     "tests/**",

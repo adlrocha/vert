@@ -367,6 +367,9 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
                     format!("⊘ Guardrails {broken}"),
                     Style::default().fg(theme::REMOVED),
                 )
+            } else if e.guard.is_none() {
+                // Nothing was checked: no tick for it.
+                ("○ Guardrails".to_owned(), theme::muted())
             } else {
                 ("✓ Guardrails".to_owned(), Style::default().fg(theme::ADDED))
             }
@@ -699,7 +702,7 @@ fn guardrails(out: &mut Detail, e: &Explanation, marks: ConcernMarks<'_>) {
             guard_facts(out, g, Some((&keys, &mut next)), marks);
         }
         None => out.text(
-            "No architecture model to check against: write .vert/arch.toml, or open the Arch tab (5) to have one made.",
+            "vert didn't check this change: there is no architecture model (write .vert/arch.toml, or open the Arch tab, 5), or the change has no local checkout, as for a pull request.",
             theme::muted(),
         ),
     }
@@ -1000,5 +1003,23 @@ pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram) {
         if selected {
             out.mark_last();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guardrails_get_a_tick_only_when_vert_checked_the_change() {
+        let unchecked = Explanation::default();
+        let (row, _) = outline_row(&unchecked, Item::Guardrails);
+        assert_eq!(row, "○ Guardrails");
+        let checked = Explanation {
+            guard: Some(Box::default()),
+            ..Explanation::default()
+        };
+        let (row, _) = outline_row(&checked, Item::Guardrails);
+        assert_eq!(row, "✓ Guardrails");
     }
 }

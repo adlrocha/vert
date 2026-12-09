@@ -436,7 +436,7 @@ fn ground(ctx: &Context, entry: &Entry, files: &[git::diff::FileDiff]) -> Option
     use crate::arch::guard;
     let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
     let root = git::workdir(&repo).ok()?;
-    let Ok(Some((model, source))) = crate::arch::load(&root, repo.commondir(), &ctx.arch) else {
+    let Ok(Some((model, _))) = crate::arch::load(&root, repo.commondir(), &ctx.arch) else {
         return guard::notes(&root, guard::NOTES_BYTES).map(|(name, text)| Grounding {
             context: format!(
                 "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
@@ -445,7 +445,7 @@ fn ground(ctx: &Context, entry: &Entry, files: &[git::diff::FileDiff]) -> Option
         });
     };
     let mut context = guard::slice(&model, &guard::touched(&model, files));
-    let checked = check_change(&repo, &root, entry, files, (&model, source));
+    let checked = check_change(&repo, &root, entry, files, &model);
     if let Some(found) = &checked {
         context.push_str("\nWhat vert found in the change:\n");
         context.push_str(&guard::facts(found));
@@ -464,13 +464,13 @@ fn check_change(
     root: &Path,
     entry: &Entry,
     files: &[git::diff::FileDiff],
-    (model, source): (&crate::arch::model::ArchModel, crate::arch::Source),
+    model: &crate::arch::model::ArchModel,
 ) -> Option<crate::arch::guard::Guard> {
     if matches!(entry.target, Target::PullRequest(_)) && entry.root.is_none() {
         return None;
     }
     let versions = git::versions::Versions::of(repo, entry.target, Some(root)).ok()?;
-    crate::arch::guard::check(model, source, root, files, &versions).ok()
+    crate::arch::guard::check(model, root, files, &versions).ok()
 }
 
 /// The architecture check of `entry`'s change, whose diff is `files`, for
@@ -480,8 +480,8 @@ fn guard_message(ctx: &Context, key: u64, entry: &Entry, files: &[git::diff::Fil
         .ok()
         .and_then(|repo| {
             let root = git::workdir(&repo).ok()?;
-            let (model, source) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
-            check_change(&repo, &root, entry, files, (&model, source))
+            let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
+            check_change(&repo, &root, entry, files, &model)
         });
     Msg::ChangeChecked {
         key,
@@ -498,9 +498,9 @@ fn badges(ctx: &Context, entries: &[Entry]) -> Vec<(String, crate::arch::guard::
         .filter_map(|e| {
             let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
             let root = git::workdir(&repo).ok()?;
-            let (model, source) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
+            let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
             let files = git::diff::load(&repo, e.target).ok()?;
-            let guard = check_change(&repo, &root, e, &files, (&model, source))?;
+            let guard = check_change(&repo, &root, e, &files, &model)?;
             Some((e.id.clone(), guard.badge()))
         })
         .collect()

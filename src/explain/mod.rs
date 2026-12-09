@@ -584,7 +584,9 @@ impl Explanation {
                     .flat_map(|d| d.nodes.iter().flat_map(|n| &n.refs)),
             );
         let unexplained = unexplained(files, covered);
-        let logic = files.iter().any(|f| !is_test_path(&f.stat.path));
+        let logic = files
+            .iter()
+            .any(|f| !crate::arch::model::is_test_path(&f.stat.path));
         let untested_behaviors = if logic {
             behaviors
                 .iter()
@@ -706,19 +708,6 @@ pub fn hunk_at(files: &[FileDiff], path: &str, line: usize, old: bool) -> Option
             .iter()
             .any(|l| if old { l.old_no } else { l.new_no } == Some(line))
     })
-}
-
-/// Whether `path` looks like test code: under a `tests` or `__tests__`
-/// directory, or named like a test file in Rust, Go, TypeScript or
-/// JavaScript.
-fn is_test_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.split('/')
-        .any(|part| matches!(part, "tests" | "__tests__" | "test"))
-        || name == "tests.rs"
-        || name.ends_with("_test.go")
-        || name.contains(".test.")
-        || name.contains(".spec.")
 }
 
 /// Agent text made safe to draw: trimmed, with tabs expanded and control
@@ -1425,8 +1414,14 @@ mod tests {
                 .untested_behaviors,
             0
         );
-        assert!(is_test_path("src/x_test.go") && is_test_path("web/a.spec.ts"));
-        assert!(is_test_path("src/app/tests.rs") && !is_test_path("src/app.rs"));
+        assert!(
+            crate::arch::model::is_test_path("src/x_test.go")
+                && crate::arch::model::is_test_path("web/a.spec.ts")
+        );
+        assert!(
+            crate::arch::model::is_test_path("src/app/tests.rs")
+                && !crate::arch::model::is_test_path("src/app.rs")
+        );
     }
 
     #[test]

@@ -9,9 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-
-use super::Source;
 use super::check::{CheckReport, Checker, EdgeFact};
 use super::model::ArchModel;
 use crate::ast::{self, Sides, StructuralDelta};
@@ -25,7 +22,7 @@ pub const NOTES_BYTES: usize = 8 * 1024;
 const SAMPLES: usize = 3;
 
 /// What a change does to the architecture.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Guard {
     /// The check of the files it touched, with the public items it changed.
     pub report: CheckReport,
@@ -34,9 +31,6 @@ pub struct Guard {
     /// Dependencies between components it adds that the files it touched
     /// didn't have before.
     pub new_edges: Vec<EdgeFact>,
-    /// Where the model it was checked against came from.
-    #[serde(skip)]
-    pub source: Option<Source>,
 }
 
 /// The counts the feed and branch rows show for a change.
@@ -92,7 +86,6 @@ impl Guard {
 /// A message when the model's globs can't be compiled.
 pub fn check(
     model: &ArchModel,
-    source: Source,
     root: &Path,
     files: &[FileDiff],
     sides: &dyn Sides,
@@ -105,7 +98,6 @@ pub fn check(
         report,
         delta,
         new_edges,
-        source: Some(source),
     })
 }
 
@@ -479,7 +471,7 @@ mod tests {
             "src/app.rs".to_owned(),
             (Some(before.to_owned()), Some(after.to_owned())),
         )]));
-        let guard = check(&model(), Source::Committed, t.path(), &files, &sides).expect("guard");
+        let guard = check(&model(), t.path(), &files, &sides).expect("guard");
         let rules: Vec<_> = guard
             .report
             .violations

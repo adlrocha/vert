@@ -119,6 +119,9 @@ pub struct ArchState {
     pub answers: Vec<(String, String)>,
     /// Waiting for `y` to replace the committed `.vert/arch.toml`.
     pub confirm_export: bool,
+    /// Why the last read of the model failed (`.vert/arch.toml` may be
+    /// there and not parse), while the analysis on screen is older.
+    pub load_error: Option<String>,
 }
 
 impl ArchState {
@@ -429,8 +432,14 @@ impl App {
         let follow_up = self.arch.load.finish();
         let mut effects = Vec::new();
         match result {
-            Ok(a) => self.set_analysis(a),
-            Err(e) => self.arch.error = Some(e),
+            Ok(a) => {
+                self.arch.load_error = None;
+                self.set_analysis(a);
+            }
+            Err(e) => {
+                self.arch.load_error = Some(e.clone());
+                self.arch.error = Some(e);
+            }
         }
         effects.extend(self.check_open_explanation());
         effects.extend(self.request_badges(true));
@@ -478,6 +487,7 @@ impl App {
         if changed {
             // Badges were worked out against the old model, and any still
             // on their way were too.
+            self.arch.badges.clear();
             self.arch.checked.clear();
             self.arch.guards.clear();
             self.arch.pending_checks.clear();
@@ -700,12 +710,13 @@ impl App {
     }
 
     /// `w`: writes the model to `.vert/arch.toml`, after a `y` when that
-    /// would replace the committed one.
+    /// would replace the committed one, or when the last read failed (a
+    /// `.vert/arch.toml` that doesn't parse is still the user's file).
     fn export_arch(&mut self) -> Vec<Effect> {
         let Some(a) = &self.arch.analysis else {
             return Vec::new();
         };
-        if a.source == Source::Committed {
+        if a.source == Source::Committed || self.arch.load_error.is_some() {
             self.arch.confirm_export = true;
             return Vec::new();
         }

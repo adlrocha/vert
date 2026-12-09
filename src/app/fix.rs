@@ -1,7 +1,8 @@
 //! Fixes: `f` in a diff or an explanation asks the coding agent to act on a
 //! piece of feedback, in the checkout of the line of work under review.
 //!
-//! The feedback is typed (or taken from an explanation's concern) in a
+//! The feedback is typed (or taken from an explanation's concern or
+//! guardrail) in a
 //! small prompt. Sending it runs the agent in the background; an open diff
 //! of the checkout's uncommitted changes shows its edits as they are made.
 //! When it is done its edits are committed on the checkout's branch (or left

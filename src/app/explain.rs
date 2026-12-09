@@ -1,7 +1,7 @@
 //! The explain view: an agent's walkthrough of the open change, stacked over
 //! its diff. `x` opens it, `⏎` jumps from a claim to the hunk it is about,
-//! `a` asks the agent a follow-up question, `space` marks concerns for `f`
-//! to fix together, and `r` explains the change again as it is now.
+//! `a` asks the agent a follow-up question, `space` marks concerns and
+//! broken or strained guardrails for `f` to fix together, and `r` explains the change again as it is now.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

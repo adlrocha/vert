@@ -649,8 +649,9 @@ readable only by you) instead, so nothing in the repository changes, and
 
 **Badges.** With a model, vert checks uncommitted work, every branch and
 the newest `--arch-max-checks` commits (default 40; older history is never
-checked) against it, that many changes per pass, and marks their rows: `⊘` boundaries broken, `△` drift, `◇`
-public items changed. Checks are local and run with `--no-network` too.
+checked), at most that many changes per pass, and marks their rows: `⊘`
+boundaries broken, `△` drift, `◇` public items changed. Checks are local
+and run with `--no-network` too.
 
 **`vert arch status`** lists the components with their file counts, the
 dependencies between them, and what a check finds (`--json` for a
