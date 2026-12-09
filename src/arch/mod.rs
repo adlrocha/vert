@@ -50,7 +50,9 @@ impl Source {
 /// How to look at a repository's architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Where bootstrapped models are kept, or `None` for no cache.
+    /// Where bootstrapped models are kept. `Config::arch_settings` always
+    /// sets one; `None` (tests, or a library caller) keeps vert out of any
+    /// cache: `--cached` and `init --cache` then refuse.
     pub cache: Option<ArchCache>,
     /// Most files a whole-repository check reads (`--arch-max-files`).
     pub max_files: usize,
@@ -146,7 +148,8 @@ pub struct RepoFiles {
     pub files: Vec<(String, FileFacts)>,
     /// How many files were left out past `--arch-max-files`.
     pub skipped: usize,
-    /// Source files that couldn't be read or decoded.
+    /// Source files that couldn't be read or decoded, and paths the walk
+    /// couldn't list or doesn't follow.
     pub unread: Vec<String>,
 }
 
@@ -159,8 +162,10 @@ pub fn read_repo(
     ignoring: &model::Matcher,
     max_files: usize,
 ) -> RepoFiles {
-    let (paths, skipped) = check::list_files(root, max_files, ignoring);
-    let (files, unread) = check::scan(repo, &paths);
+    let walk = check::walk(root, ignoring);
+    let (paths, skipped) = check::cap(walk.files, max_files);
+    let (files, mut unread) = check::scan(repo, &paths);
+    unread.extend(walk.unlisted);
     RepoFiles {
         files,
         skipped,
@@ -176,23 +181,15 @@ pub fn default_ignores() -> Result<model::Matcher, String> {
     model::Matcher::new(&ArchModel::default()).map_err(|e| e.to_string())
 }
 
-/// `read` (from [`read_repo`]) checked against `model` as a whole
+/// `read` (from [`read_repo`]) checked by `checker` as a whole
 /// repository: the one place truncated and unread files are recorded, so
 /// `--strict` treats every caller alike.
-///
-/// # Errors
-/// A message when `model` doesn't compile.
-pub fn check_repo(
-    model: &ArchModel,
-    repo: &ast::Repo,
-    read: &RepoFiles,
-) -> Result<CheckReport, String> {
-    let mut report = Checker::new(model)
-        .map(|c| c.check(repo, &read.files, true))
-        .map_err(|e| e.to_string())?;
+#[must_use]
+pub fn check_repo(checker: &Checker, repo: &ast::Repo, read: &RepoFiles) -> CheckReport {
+    let mut report = checker.check(repo, &read.files, true);
     report.truncated(read.skipped);
     report.unread(read.unread.clone());
-    Ok(report)
+    report
 }
 
 /// Reads every file of the repository at `root` (at most
@@ -216,7 +213,8 @@ pub fn analyze(root: &Path, git_dir: &Path, settings: &Settings) -> Result<Analy
             Source::Scan,
         )
     });
-    let report = check_repo(&model, &repo, &read)?;
+    let checker = Checker::new(&model).map_err(|e| e.to_string())?;
+    let report = check_repo(&checker, &repo, &read);
     let files = read.files;
     Ok(Analysis {
         model,

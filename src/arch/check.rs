@@ -159,7 +159,9 @@ pub struct CheckReport {
     /// Files checked, by component.
     #[serde(default)]
     pub component_files: BTreeMap<String, usize>,
-    /// Source files vert couldn't read or decode, so couldn't check.
+    /// Source files vert couldn't read or decode, and paths its walk
+    /// couldn't list or doesn't follow (unreadable directories, links to
+    /// directories or source files), so couldn't check.
     #[serde(default)]
     pub unread_files: Vec<String>,
 }
@@ -519,7 +521,20 @@ impl<'m> Checker<'m> {
         // The files the whole-repository walk reads, nothing else. A
         // deleted file is gone from the walk, so `ignore_paths` alone
         // judges it: its removed items are still reported.
-        let walked: BTreeSet<String> = walk(repo.root(), &self.matcher).into_iter().collect();
+        let walk = walk(repo.root(), &self.matcher);
+        let walked: BTreeSet<&String> = walk.files.iter().collect();
+        // A changed file behind a link or an unreadable directory goes
+        // unchecked, and says so.
+        let hidden = |path: &str| {
+            walk.unlisted
+                .iter()
+                .any(|u| path == u || path.starts_with(&format!("{u}/")))
+        };
+        let mut unread: Vec<String> = files
+            .iter()
+            .filter(|f| f.stat.status != FileStatus::Deleted && hidden(&f.stat.path))
+            .map(|f| f.stat.path.clone())
+            .collect();
         let files: Vec<FileDiff> = files
             .iter()
             .filter(|f| {
@@ -532,7 +547,6 @@ impl<'m> Checker<'m> {
             .cloned()
             .collect();
         let mut touched: Vec<(String, FileFacts)> = Vec::new();
-        let mut unread = Vec::new();
         for f in files
             .iter()
             .filter(|f| f.stat.status != FileStatus::Deleted)
@@ -608,7 +622,13 @@ pub fn exported_names(facts: &FileFacts) -> impl Iterator<Item = String> + '_ {
 /// `max`.
 #[must_use]
 pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, usize) {
-    let mut files = walk(root, matcher);
+    cap(walk(root, matcher).files, max)
+}
+
+/// `files` with at most `max` of those vert reads, and how many of those
+/// were left out.
+#[must_use]
+pub fn cap(mut files: Vec<String>, max: usize) -> (Vec<String>, usize) {
     let mut read = 0;
     let mut skipped = 0;
     files.retain(|f| {
@@ -629,21 +649,68 @@ pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, u
 /// ignore. The one answer to which files a check reads, for the whole
 /// repository and for a change alike.
 #[must_use]
-pub fn walk(root: &Path, matcher: &Matcher) -> Vec<String> {
-    let mut files: Vec<String> = ignore::WalkBuilder::new(root)
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| {
-            e.path()
-                .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
-        .filter(|f| !matcher.is_ignored(f))
-        .collect();
-    files.sort();
-    files
+pub fn walk(root: &Path, matcher: &Matcher) -> Walk {
+    let relative = |p: &Path| {
+        p.strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    };
+    let mut out = Walk::default();
+    for entry in ignore::WalkBuilder::new(root).build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                // A directory or file it couldn't open: a check can't vouch
+                // for what it never listed.
+                let path = error_path(&e)
+                    .and_then(relative)
+                    .unwrap_or_else(|| e.to_string());
+                if !matcher.is_ignored(&path) {
+                    out.unlisted.push(path);
+                }
+                continue;
+            }
+        };
+        let Some(path) = relative(entry.path()).filter(|p| !matcher.is_ignored(p)) else {
+            continue;
+        };
+        match entry.file_type() {
+            Some(t) if t.is_file() => out.files.push(path),
+            // Links aren't followed: one to a directory or a source file
+            // hides code from the check.
+            Some(t)
+                if t.is_symlink()
+                    && (entry.path().is_dir() || ast::Language::of(&path).is_some()) =>
+            {
+                out.unlisted.push(path);
+            }
+            _ => {}
+        }
+    }
+    out.files.sort();
+    out.unlisted.sort();
+    out
+}
+
+/// What [`walk`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Walk {
+    /// The files a check reads, in name order.
+    pub files: Vec<String>,
+    /// Paths it couldn't list or doesn't follow: unreadable directories,
+    /// and links to directories or source files.
+    pub unlisted: Vec<String>,
+}
+
+/// The path an `ignore` walk error is about, if it names one.
+fn error_path(e: &ignore::Error) -> Option<&Path> {
+    match e {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            error_path(err)
+        }
+        _ => None,
+    }
 }
 
 /// Reads every file of `files` (paths in `repo`) that vert understands.

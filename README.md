@@ -591,7 +591,7 @@ import. It never needs the network.
 | `--diff [BASE]` | Check only what changed since BASE (from where it meets `HEAD`), uncommitted work included, and list the public items it added, removed or changed. Without BASE, only uncommitted changes. Give the path before it: `vert check ~/app --diff main` |
 | `--working` | Only uncommitted changes, like `--diff` without BASE |
 | `--json` | The report as JSON, for coding agents and CI |
-| `--strict` | Fail on drift too, when the check left files out past `--arch-max-files`, and when a source file couldn't be read as UTF-8 text. With `--diff`/`--working`, drift is only undeclared dependencies and unmapped or ambiguous files |
+| `--strict` | Fail on drift too, when the check left files out past `--arch-max-files`, and when it couldn't read a path: a source file that isn't UTF-8 text, a directory it can't open, or a link to a directory or source file (links aren't followed). With `--diff`/`--working`, drift is only undeclared dependencies and unmapped or ambiguous files |
 | `--cached` | Use the model `vert arch init --cache` kept for this repository instead of `.vert/arch.toml` |
 
 **`vert arch init`** writes `.vert/arch.toml`. It infers components from
@@ -606,7 +606,11 @@ component's main public items, and the README and agent notes (up to
 globs that match no file, unknown components, items and files, and
 boundaries the code already breaks are dropped, and files the answer left
 out keep their inferred component. `--scan-only` writes the inferred
-components alone, without an agent, and works offline. It refuses to
+components alone, without an agent, and works offline; `--no-network`
+refuses the agent pass, even for a local `--explain-cmd`, so use
+`--scan-only` there. Each component's `allow_components` is grown to cover
+the dependencies the code has now, so `--strict` catches only the ones
+added later. It refuses to
 replace an existing file without `--force`, and never commits it.
 With `--cache` it keeps the model in vert's cache (`$XDG_CACHE_HOME/vert/arch`,
 readable only by you) instead, so nothing in the repository changes, and
@@ -622,7 +626,7 @@ inferred components.
 | Flag                     | Default | Meaning                                         |
 | ------------------------ | ------- | ----------------------------------------------- |
 | `--limit`                | 500     | Commits loaded into the feed and hotspots        |
-| `--module-depth`         | 1       | Directory depth that defines a module           |
+| `--module-depth`         | 1       | Directory depth that defines a module, and where `vert arch init` starts splitting the repository into components |
 | `--wide-modules`         | 3       | Modules touched for a change to count as wide   |
 | `--medium-lines` / `--large-lines` / `--xl-lines` | 50 / 200 / 1000 | Size thresholds (added + removed) |
 | `--debounce-ms`          | 300     | Quiet period before reacting to file changes    |

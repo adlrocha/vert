@@ -130,7 +130,7 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
     let (report, scope) = match (args.diff.as_deref(), args.working) {
         (None, false) => {
             let read = super::read_repo(&facts, &root, checker.matcher(), settings.max_files);
-            let report = super::check_repo(&model, &facts, &read)?;
+            let report = super::check_repo(&checker, &facts, &read);
             (report, "whole repository".to_owned())
         }
         (Some(""), _) | (None, true) => {
@@ -234,8 +234,8 @@ fn left_out(report: &CheckReport) -> Vec<String> {
     }
     if let Some(first) = report.unread_files.first() {
         lines.push(format!(
-            "{} couldn't be read as UTF-8 text, so went unchecked (first: {first})",
-            plural(report.unread_files.len(), "source file")
+            "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
+            plural(report.unread_files.len(), "path")
         ));
     }
     lines
@@ -419,7 +419,8 @@ fn init(
         super::write(&root, &model)?;
         format!("Wrote {MODEL_PATH}")
     };
-    let report = super::check_repo(&model, &facts, &read)?;
+    let checker = Checker::new(&model).map_err(|e| e.to_string())?;
+    let report = super::check_repo(&checker, &facts, &read);
     emit(
         out,
         &format!(
@@ -613,7 +614,7 @@ reason = "App stays pure"
         let (ok, text) = vert(&t, &["check", "{repo}"]);
         assert_eq!(ok, Ok(true), "{text}");
         assert!(
-            text.contains("1 source file couldn't be read as UTF-8 text, so went unchecked (first: src/latin.rs)"),
+            text.contains("1 path couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: src/latin.rs)"),
             "{text}"
         );
         assert!(
@@ -626,6 +627,31 @@ reason = "App stays pure"
         let (ok, text) = vert(&t, &["check", "{repo}", "--working", "--strict"]);
         assert_eq!(ok, Ok(false), "{text}");
         assert!(text.contains("src/latin.rs"), "{text}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_and_unreadable_directories_fail_strict() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = rust_repo();
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("x.rs"), "use crate::jobs;\n").expect("write");
+        std::os::unix::fs::symlink(outside.path(), t.path().join("src/shared")).expect("link");
+        let (ok, text) = vert(&t, &["check", "{repo}", "--strict"]);
+        assert_eq!(ok, Ok(false), "{text}");
+        assert!(text.contains("(first: src/shared)"), "{text}");
+        std::fs::remove_file(t.path().join("src/shared")).expect("unlink");
+        let locked = t.path().join("src/secret");
+        std::fs::create_dir(&locked).expect("mkdir");
+        std::fs::write(locked.join("x.rs"), "use crate::jobs;\n").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let listable = std::fs::read_dir(&locked).is_ok(); // root reads anything
+        let (ok, text) = vert(&t, &["check", "{repo}", "--strict"]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        if !listable {
+            assert_eq!(ok, Ok(false), "{text}");
+            assert!(text.contains("src/secret"), "{text}");
+        }
     }
 
     #[test]

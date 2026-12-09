@@ -32,7 +32,9 @@ pub struct Config {
     #[arg(long, global = true, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: u32,
 
-    /// Directory depth that defines a module (1 = top-level folders).
+    /// Directory depth that defines a module (1 = top-level folders); also
+    /// the depth `vert arch init` and the Arch tab start from when they
+    /// infer components.
     #[arg(long, global = true, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     pub module_depth: u16,
 
@@ -225,7 +227,9 @@ pub struct CheckArgs {
     /// Fail on drift too (undeclared dependencies, unmapped files, missing
     /// owned items; with `--diff`/`--working`, only dependencies and
     /// unmapped or ambiguous files are checked), on files left out past
-    /// `--arch-max-files`, and on source files that aren't UTF-8 text.
+    /// `--arch-max-files`, and on paths it couldn't read: source files that
+    /// aren't UTF-8 text, unreadable directories, and links to directories
+    /// or source files.
     #[arg(long)]
     pub strict: bool,
     /// Check against the model vert cached for this repository instead of
