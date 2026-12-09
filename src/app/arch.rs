@@ -124,7 +124,27 @@ pub struct ArchState {
     pub load_error: Option<String>,
 }
 
+/// A badge pass's answer for one change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryBadge {
+    /// The change's feed id.
+    pub id: String,
+    /// What it pointed at when it was checked.
+    pub target: Target,
+    /// Its counts, or `None` when it couldn't be checked.
+    pub badge: Option<Badge>,
+}
+
 impl ArchState {
+    /// Whether there is a model to check changes against (a committed or
+    /// cached one, not only what the files suggest).
+    #[must_use]
+    pub fn modelled(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(|a| a.source != Source::Scan)
+    }
+
     /// An empty state that checks at most `max_checks` changes for badges
     /// in one pass.
     #[must_use]
@@ -246,23 +266,6 @@ fn files_by_component(a: &Analysis) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// What a fix of `v` asks the agent.
-#[must_use]
-pub fn violation_request(v: &Violation) -> String {
-    let target = v
-        .target
-        .as_ref()
-        .map(|t| format!(" (part of {t})"))
-        .unwrap_or_default();
-    format!(
-        "This breaks the architecture rule `{}`: {} must not use {}{target}, because {}. Remove the dependency without changing behaviour, moving the work to where the rule allows it.",
-        v.rule,
-        v.from,
-        v.import,
-        v.reason.trim_end_matches('.')
-    )
-}
-
 impl App {
     /// `effects` and, once the architecture has been read, a new read: a
     /// fix may have mended (or broken) a rule.
@@ -277,26 +280,34 @@ impl App {
     /// none yet and the model has come: an explanation opened before the
     /// model was read gets its guardrails too.
     fn check_open_explanation(&mut self) -> Option<Effect> {
-        let modelled = self
-            .arch
-            .analysis
-            .as_ref()
-            .is_some_and(|a| a.source != Source::Scan);
         let Some(super::View::Explain(v)) = self.views.last() else {
             return None;
         };
-        if !modelled
-            || self.arch.guards.contains_key(&v.key)
-            || self.arch.pending_checks.contains(&v.key)
+        let (key, entry, files) = (v.key, v.entry.clone(), v.files.clone());
+        self.request_change_check(key, &entry, &files, false)
+    }
+
+    /// The architecture check of the change `key` (`entry`, whose diff is
+    /// `files`), when there is a model and it has none yet, or `fresh`
+    /// asks for it again: the one place such a check is requested.
+    pub(super) fn request_change_check(
+        &mut self,
+        key: u64,
+        entry: &Entry,
+        files: &[crate::git::diff::FileDiff],
+        fresh: bool,
+    ) -> Option<Effect> {
+        if !self.arch.modelled()
+            || self.arch.pending_checks.contains(&key)
+            || (!fresh && self.arch.guards.contains_key(&key))
         {
             return None;
         }
-        let (key, entry, files) = (v.key, self.rooted(&v.entry), v.files.clone());
         self.arch.pending_checks.insert(key);
         Some(Effect::CheckChange {
             key,
-            entry: Box::new(entry),
-            files,
+            entry: Box::new(self.rooted(entry)),
+            files: files.to_vec(),
         })
     }
 
@@ -484,7 +495,14 @@ impl App {
         self.arch.component_files = files_by_component(&a);
         self.arch.analysis = Some(a);
         self.arch.error = None;
-        if changed {
+        // Without a model no badge is worked out, so none may stay up.
+        if changed
+            || self
+                .arch
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a.source == Source::Scan)
+        {
             // Badges were worked out against the old model, and any still
             // on their way were too.
             self.arch.badges.clear();
@@ -504,12 +522,7 @@ impl App {
     /// commits, at most that many in one pass; the next pass follows when
     /// one is done.
     pub(super) fn request_badges(&mut self, worktree: bool) -> Vec<Effect> {
-        let modelled = self
-            .arch
-            .analysis
-            .as_ref()
-            .is_some_and(|a| a.source != Source::Scan);
-        if !modelled {
+        if !self.arch.modelled() {
             return Vec::new();
         }
         if worktree && let Some(w) = &self.feed.worktree {
@@ -544,13 +557,23 @@ impl App {
     }
 
     /// Badges came for some changes.
-    pub(super) fn on_entries_checked(&mut self, badges: Vec<(String, Badge)>) -> Vec<Effect> {
+    pub(super) fn on_entries_checked(&mut self, badges: Vec<EntryBadge>) -> Vec<Effect> {
         self.arch.badge_load.finish();
         if std::mem::take(&mut self.arch.stale_badges) {
             self.arch.badge_load = Loader::default();
             return self.request_badges(false);
         }
-        self.arch.badges.extend(badges);
+        for b in badges {
+            // A change that moved since it was sent is checked again; this
+            // answer is about what it was.
+            if self.arch.checked.get(&b.id) != Some(&b.target) {
+                continue;
+            }
+            match b.badge {
+                Some(badge) => self.arch.badges.insert(b.id, badge),
+                None => self.arch.badges.remove(&b.id),
+            };
+        }
         // The next pass, if any change is still without a badge for its
         // target; the candidates are bounded, so this ends.
         self.arch.badge_load = Loader::default();
@@ -562,13 +585,25 @@ impl App {
         if !self.arch.pending_checks.remove(&key) {
             return;
         }
-        if let Some(g) = &guard
-            && let Some(id) = self.views.iter().rev().find_map(|v| match v {
-                super::View::Explain(x) if x.key == key => Some(x.entry.id.clone()),
-                _ => None,
-            })
-        {
-            self.arch.badges.insert(id, g.badge());
+        if let Some(g) = &guard {
+            for v in &mut self.views {
+                let super::View::Explain(x) = v else {
+                    continue;
+                };
+                if x.key != key {
+                    continue;
+                }
+                self.arch.badges.insert(x.entry.id.clone(), g.badge());
+                // A kept answer opened without a check gets this one.
+                if let super::explain::Status::Ready(e, _) = &mut x.status
+                    && e.guard.is_none()
+                {
+                    e.ground(Some((**g).clone()), &x.files);
+                    if let Some(kept) = self.explain.answers.get_mut(&key) {
+                        kept.0.ground(Some((**g).clone()), &x.files);
+                    }
+                }
+            }
         }
         self.arch.guards.insert(key, guard);
     }
@@ -706,7 +741,13 @@ impl App {
             .unwrap_or_else(Entry::uncommitted);
         let place = Some(format!("{}:{}", v.path, v.line));
         let excerpt = format!("{}:{}: {}\n", v.path, v.line, v.import);
-        self.start_draft(&entry, place, excerpt, violation_request(&v), None);
+        self.start_draft(
+            &entry,
+            place,
+            excerpt,
+            crate::fix::violation_request(&v),
+            None,
+        );
     }
 
     /// `w`: writes the model to `.vert/arch.toml`, after a `y` when that

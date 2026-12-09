@@ -82,7 +82,41 @@ pub fn locate<'a>(r: &Ref, files: &'a [FileDiff]) -> (Option<&'a FileDiff>, Opti
     (file, line)
 }
 
-/// The feedback and excerpt asking to fix several `concerns` of a change
+/// What a fix of the boundary violation `v` asks the agent.
+#[must_use]
+pub fn violation_request(v: &crate::arch::check::Violation) -> String {
+    let target = v
+        .target
+        .as_ref()
+        .map(|t| format!(" (part of {t})"))
+        .unwrap_or_default();
+    format!(
+        "This breaks the architecture rule `{}`: {} must not use {}{target}, because {}. Remove the dependency without changing behaviour, moving the work to where the rule allows it.",
+        v.rule,
+        v.from,
+        v.import,
+        v.reason.trim_end_matches('.')
+    )
+}
+
+/// What a fix of an invariant the explanation found broken or strained
+/// asks the agent.
+#[must_use]
+pub fn invariant_request(c: &crate::explain::InvariantCheck) -> String {
+    format!(
+        "The change {} the invariant `{}`: {} ({}). Make it hold again.",
+        if c.status == crate::explain::InvariantStatus::Violated {
+            "breaks"
+        } else {
+            "strains"
+        },
+        c.id,
+        c.rule.trim_end_matches('.'),
+        c.detail.trim_end_matches('.')
+    )
+}
+
+/// The request to fix `concerns` together, and its title, for a change
 /// whose diff is `files`: the concerns as a numbered list, each with the
 /// places it points at, and each hunk there once, under its file's header.
 #[must_use]

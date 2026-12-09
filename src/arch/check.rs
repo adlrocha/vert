@@ -89,6 +89,9 @@ pub struct Drift {
     pub from: Option<String>,
     /// The other component, for an edge.
     pub to: Option<String>,
+    /// The item it is about, for an owned item no file exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// What it is, in words.
     pub detail: String,
 }
@@ -359,6 +362,7 @@ impl<'m> Checker<'m> {
                     line: None,
                     from: None,
                     to: None,
+                    item: None,
                     detail: format!("{path} belongs to no component"),
                 });
             }
@@ -373,6 +377,7 @@ impl<'m> Checker<'m> {
                 line: None,
                 from: Some(from.clone()),
                 to: None,
+                item: None,
                 detail: format!(
                     "{path} is in {from}, and also matches {}",
                     place.also.join(", ")
@@ -459,6 +464,7 @@ impl<'m> Checker<'m> {
                     line,
                     from: Some(edge.from.clone()),
                     to: Some(edge.to.clone()),
+                    item: None,
                     detail: format!(
                         "{} depends on {}, which its allow_components doesn't list ({} imports)",
                         edge.from, edge.to, edge.count
@@ -488,6 +494,7 @@ impl<'m> Checker<'m> {
                         line: None,
                         from: Some(name.clone()),
                         to: None,
+                        item: Some(owned.clone()),
                         detail: format!("{name} owns {owned}, but none of its files exports it"),
                     });
                 }
@@ -501,6 +508,7 @@ impl<'m> Checker<'m> {
                     line: None,
                     from: None,
                     to: None,
+                    item: None,
                     detail: format!(
                         "invariant {} is verified by {file}, which doesn't exist",
                         i.id
@@ -775,6 +783,7 @@ mod tests {
             line: None,
             from: None,
             to: None,
+            item: None,
             detail: String::new(),
         };
         let mut report = CheckReport {

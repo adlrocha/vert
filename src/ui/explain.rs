@@ -12,7 +12,9 @@ use ratatui::widgets::Paragraph;
 use super::{
     Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, width, wrap,
 };
-use crate::app::{ConcernFix, ExplainView, Item, Pane, Status, concern_key, guard_marks, items};
+use crate::app::{
+    ConcernFix, ExplainView, Item, Pane, Status, concern_key, invariant_key, items, violation_key,
+};
 use crate::arch::check::ApiChangeKind;
 use crate::arch::guard::Guard;
 use crate::explain::InvariantStatus;
@@ -96,7 +98,7 @@ pub fn draw(
                     guard_facts(
                         &mut out,
                         g,
-                        None,
+                        false,
                         ConcernMarks {
                             marked: &v.marked,
                             fixes,
@@ -695,12 +697,8 @@ fn overview(out: &mut Detail, e: &Explanation) {
 /// against each invariant. Violations and strained invariants are stops,
 /// marked like concerns.
 fn guardrails(out: &mut Detail, e: &Explanation, marks: ConcernMarks<'_>) {
-    let keys: Vec<String> = guard_marks(e).into_iter().map(|m| m.key).collect();
-    let mut next = 0;
     match &e.guard {
-        Some(g) => {
-            guard_facts(out, g, Some((&keys, &mut next)), marks);
-        }
+        Some(g) => guard_facts(out, g, true, marks),
         None => out.text(
             "vert didn't check this change: there is no architecture model (write .vert/arch.toml, or open the Arch tab, 5), or the change has no local checkout, as for a pull request.",
             theme::muted(),
@@ -724,9 +722,7 @@ fn guardrails(out: &mut Detail, e: &Explanation, marks: ConcernMarks<'_>) {
             format!("{}: {}", c.id, c.detail)
         };
         if c.status.fixable() {
-            let key = keys.get(next).cloned().unwrap_or_default();
-            next += 1;
-            mark_line(out, &key, glyph, style, &text, marks);
+            mark_line(out, &invariant_key(c), glyph, style, &text, marks);
         } else {
             out.prefixed(glyph, style, &text);
         }
@@ -760,34 +756,24 @@ fn mark_line(
     }
 }
 
-/// What vert's own check of a change found: violations (as stops when
-/// `stops` gives their keys and the count so far), new dependencies,
-/// drift and public API changes.
-fn guard_facts(
-    out: &mut Detail,
-    g: &Guard,
-    stops: Option<(&[String], &mut usize)>,
-    marks: ConcernMarks<'_>,
-) {
+/// What vert's own check of a change found: violations (markable stops
+/// when `markable`), new dependencies, drift and public API changes.
+fn guard_facts(out: &mut Detail, g: &Guard, markable: bool, marks: ConcernMarks<'_>) {
     let r = &g.report;
     let red = Style::default().fg(theme::REMOVED);
     if r.violations.is_empty() {
         out.text("✓ No boundary broken.", Style::default().fg(theme::ADDED));
     } else {
         out.heading("Boundaries broken");
-        let mut stops = stops;
         for v in &r.violations {
             let text = format!(
                 "{}:{} {}: {} imports {}",
                 v.path, v.line, v.rule, v.from, v.import
             );
-            match stops.as_mut() {
-                Some((keys, next)) => {
-                    let key = keys.get(**next).cloned().unwrap_or_default();
-                    **next += 1;
-                    mark_line(out, &key, "⊘ ", red, &text, marks);
-                }
-                None => out.prefixed("⊘ ", red, &text),
+            if markable {
+                mark_line(out, &violation_key(v), "⊘ ", red, &text, marks);
+            } else {
+                out.prefixed("⊘ ", red, &text);
             }
         }
     }

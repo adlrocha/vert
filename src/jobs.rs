@@ -491,17 +491,21 @@ fn guard_message(ctx: &Context, key: u64, entry: &Entry, files: &[git::diff::Fil
 
 /// Badges for `entries`: each change's diff checked against the model.
 /// Pull requests, and changes whose diff can't be read, get none.
-fn badges(ctx: &Context, entries: &[Entry]) -> Vec<(String, crate::arch::guard::Badge)> {
+fn badges(ctx: &Context, entries: &[Entry]) -> Vec<crate::app::EntryBadge> {
+    let badge = |e: &Entry| {
+        let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
+        let root = git::workdir(&repo).ok()?;
+        let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
+        let files = git::diff::load(&repo, e.target).ok()?;
+        Some(check_change(&repo, &root, e, &files, &model)?.badge())
+    };
     entries
         .iter()
         .filter(|e| !matches!(e.target, Target::PullRequest(_)))
-        .filter_map(|e| {
-            let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
-            let root = git::workdir(&repo).ok()?;
-            let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
-            let files = git::diff::load(&repo, e.target).ok()?;
-            let guard = check_change(&repo, &root, e, &files, &model)?;
-            Some((e.id.clone(), guard.badge()))
+        .map(|e| crate::app::EntryBadge {
+            id: e.id.clone(),
+            target: e.target,
+            badge: badge(e),
         })
         .collect()
 }
@@ -1401,7 +1405,14 @@ mod tests {
         else {
             panic!("badges")
         };
-        assert_eq!(badges, [(wt.id.clone(), g.badge())]);
+        assert_eq!(
+            badges,
+            [crate::app::EntryBadge {
+                id: wt.id.clone(),
+                target: wt.target,
+                badge: Some(g.badge()),
+            }]
+        );
         // Explaining grounds the agent in the touched part of the model.
         let grounding = ground(&c, &wt, &files).expect("grounded");
         assert!(grounding.context.contains("pure"), "{}", grounding.context);
@@ -1432,7 +1443,7 @@ mod tests {
         assert_eq!(badges_of(&c, &pr), Vec::new());
     }
 
-    fn badges_of(c: &Context, e: &Entry) -> Vec<(String, crate::arch::guard::Badge)> {
+    fn badges_of(c: &Context, e: &Entry) -> Vec<crate::app::EntryBadge> {
         badges(c, std::slice::from_ref(e))
     }
 

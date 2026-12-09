@@ -413,7 +413,10 @@ impl App {
     /// lines of work it needs have loaded.
     pub(super) fn start_at(&mut self, start: Start) -> Vec<Effect> {
         self.branches.start = Some(start);
-        self.enter_branches()
+        let mut effects = self.enter_branches();
+        // `vert pr`/`vert branch` skip `open_tab`: the model is read here.
+        effects.extend(self.request_arch());
+        effects
     }
 
     /// Opens the line of work asked for on start, once enough has loaded to
@@ -1590,7 +1593,11 @@ mod tests {
         let mut app = app(true);
         let effects = app.update(Msg::Start(start));
         assert_eq!(app.tab, Tab::Branches);
-        assert_eq!(effects, [Effect::LoadBranches, Effect::LoadPulls]);
+        assert_eq!(
+            effects,
+            [Effect::LoadBranches, Effect::LoadPulls, Effect::LoadArch],
+            "the model is read on this path too"
+        );
         (app, effects)
     }
 
@@ -1720,7 +1727,7 @@ mod tests {
         let mut offline = app(false);
         assert_eq!(
             offline.update(Msg::Start(Start::Pull(3))),
-            [Effect::LoadBranches]
+            [Effect::LoadBranches, Effect::LoadArch]
         );
         assert_eq!(
             diffs(&offline.update(Msg::Branches(Ok(the_list())))),

@@ -17,9 +17,7 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use agents::{AgentsState, Picker, model_hint, pick_name};
-pub use arch::{
-    ArchItem, ArchQuestion, ArchState, ArchStop, stops as arch_stops, violation_request,
-};
+pub use arch::{ArchItem, ArchQuestion, ArchState, ArchStop, EntryBadge, stops as arch_stops};
 pub use ask::{AnswerView, Answered, AskDraft, AskState, Pending};
 pub use branches::{
     BranchRemoval, BranchesState, CollisionList, CollisionRow, PullStatus, Refresh, Removal, Row,
@@ -29,7 +27,7 @@ pub use branches::{
 pub(crate) use explain::pi_for_tests;
 pub use explain::{
     ExplainState, ExplainView, GuardMark, Item, Pane, Reload, Status, Stop, concern_at,
-    guard_marks, items, row_pointer, stops, targets,
+    guard_marks, invariant_key, items, row_pointer, stops, targets, violation_key,
 };
 pub use fix::{
     Checkout, ConcernFix, Concerns, Draft, Finished, FixState, Origin, Running, concern_key,
@@ -51,7 +49,7 @@ use crate::watch::Change;
 
 /// Most changes checked for architecture badges in one pass, unless
 /// `--arch-max-checks` says otherwise.
-pub const DEFAULT_ARCH_CHECKS: usize = 40;
+pub const DEFAULT_ARCH_CHECKS: u32 = 40;
 /// Maximum fuzzy file results kept for display.
 pub const FILE_RESULTS: usize = 500;
 /// Columns moved per horizontal scroll step.
@@ -757,7 +755,7 @@ pub enum Msg {
         guard: Option<Box<crate::arch::guard::Guard>>,
     },
     /// Changes were checked for their architecture badges, by entry id.
-    EntriesChecked(Vec<(String, crate::arch::guard::Badge)>),
+    EntriesChecked(Vec<EntryBadge>),
 }
 
 /// Side effects requested by [`App::update`].
@@ -983,7 +981,7 @@ impl App {
             fix: FixState::default(),
             ask: AskState::default(),
             agents: AgentsState::default(),
-            arch: ArchState::new(DEFAULT_ARCH_CHECKS),
+            arch: ArchState::new(usize::try_from(DEFAULT_ARCH_CHECKS).unwrap_or(usize::MAX)),
             views: Vec::new(),
             help: false,
             watch: WatchStatus::Live,

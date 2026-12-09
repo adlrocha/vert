@@ -1001,6 +1001,7 @@ reason = "App stays pure"
                 line: None,
                 from: Some("a".to_owned()),
                 to: None,
+                item: Some("X".to_owned()),
                 detail: "a owns X".to_owned(),
             }],
             ..CheckReport::default()

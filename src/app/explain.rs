@@ -30,7 +30,8 @@ pub enum Item {
     Step(usize),
     /// Everything the agent asks a reviewer to double-check.
     Concerns,
-    /// Hunks nothing explains.
+    /// Blind spots: hunks nothing explains, and public items and new
+    /// dependencies between components nothing accounts for.
     Unexplained,
     /// A follow-up question and its answer.
     Question(usize),
@@ -135,6 +136,19 @@ pub struct GuardMark {
     pub request: String,
 }
 
+/// The mark key of the boundary violation `v`, the same wherever it is
+/// drawn or fixed.
+#[must_use]
+pub fn violation_key(v: &crate::arch::check::Violation) -> String {
+    format!("rule:{}@{}:{}:{}", v.rule, v.path, v.line, v.import)
+}
+
+/// The mark key of the invariant judgement `c`.
+#[must_use]
+pub fn invariant_key(c: &crate::explain::InvariantCheck) -> String {
+    format!("invariant:{}", c.id)
+}
+
 /// The guardrails of `e` that can be marked and fixed: each boundary
 /// violation vert found, then each invariant the agent saw violated or
 /// strained.
@@ -145,7 +159,7 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
         .iter()
         .flat_map(|g| &g.report.violations)
         .map(|v| GuardMark {
-            key: format!("rule:{}@{}:{}:{}", v.rule, v.path, v.line, v.import),
+            key: violation_key(v),
             path: Some(v.path.clone()),
             line: Some(v.line),
             hunk: None,
@@ -153,7 +167,7 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
                 "{}:{}: {}",
                 v.path,
                 v.line,
-                crate::app::violation_request(v)
+                crate::fix::violation_request(v)
             ),
         });
     let invariants = e
@@ -161,21 +175,11 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
         .iter()
         .filter(|c| c.status.fixable())
         .map(|c| GuardMark {
-            key: format!("invariant:{}", c.id),
+            key: invariant_key(c),
             path: c.refs.first().map(|r| r.path.clone()),
             line: None,
             hunk: c.refs.first().and_then(|r| r.hunk),
-            request: format!(
-                "The change {} the invariant `{}`: {} ({}). Make it hold again.",
-                if c.status == crate::explain::InvariantStatus::Violated {
-                    "breaks"
-                } else {
-                    "strains"
-                },
-                c.id,
-                c.rule.trim_end_matches('.'),
-                c.detail.trim_end_matches('.')
-            ),
+            request: crate::fix::invariant_request(c),
         });
     violations.chain(invariants).collect()
 }
@@ -241,8 +245,10 @@ impl ExplainView {
     }
 }
 
-/// The outline of `e`: the overview, each step, then concerns and the
-/// unexplained hunks when there are any, then the follow-up questions.
+/// The outline of `e`: the overview, the guardrails and behaviours when
+/// there are any, each step, then concerns and the blind spots (hunks,
+/// public items and new dependencies nothing accounts for) when there are
+/// any, then the follow-up questions.
 #[must_use]
 pub fn items(e: &Explanation) -> Vec<Item> {
     let blind = !e.unexplained.is_empty()
@@ -366,7 +372,7 @@ pub struct ExplainState {
     /// The agent's name, or why explanations are unavailable.
     pub agent: Option<Result<String, String>>,
     /// Answers by [`diff_key`], kept while vert runs.
-    answers: HashMap<u64, Kept>,
+    pub(super) answers: HashMap<u64, Kept>,
     /// Diffs an agent is working on.
     asking: HashSet<u64>,
     /// Since when an agent has been answering a question about a diff; one
@@ -519,8 +525,16 @@ impl App {
         }
         let key = diff_key(&entry, &files);
         if let Some(view) = self.explain.parked.take_if(|v| v.key == key) {
+            // A kept answer has no check if the model came after it.
+            let unchecked = matches!(&view.status, Status::Ready(e, _) if e.guard.is_none());
             self.views.push(View::Explain(view));
-            return Vec::new();
+            return if unchecked {
+                self.request_change_check(key, &entry, &files, false)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         }
         let (status, agent) = match self.explain.answers.get(&key) {
             Some((e, cached, by)) => (
@@ -529,8 +543,13 @@ impl App {
             ),
             None => (Status::Asking(self.now), agent),
         };
-        let effects = match status {
+        let effects = match &status {
             Status::Asking(_) => self.ask(key, &entry, &files, false),
+            // A kept answer has no check if the model came after it.
+            Status::Ready(e, _) if e.guard.is_none() => self
+                .request_change_check(key, &entry, &files, false)
+                .into_iter()
+                .collect(),
             Status::Ready(..) | Status::Failed(_) => Vec::new(),
         };
         self.views.push(View::Explain(Box::new(ExplainView {
@@ -566,19 +585,7 @@ impl App {
         }];
         // Shown while the agent works; the check is instant and offline,
         // and needs a model.
-        let modelled = self
-            .arch
-            .analysis
-            .as_ref()
-            .is_some_and(|a| a.source != crate::arch::Source::Scan);
-        if modelled && (fresh || !self.arch.guards.contains_key(&key)) {
-            self.arch.pending_checks.insert(key);
-            effects.push(Effect::CheckChange {
-                key,
-                entry,
-                files: files.to_vec(),
-            });
-        }
+        effects.extend(self.request_change_check(key, &entry, files, fresh));
         effects
     }
 
@@ -1410,6 +1417,29 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::CheckChange { .. }))
         );
+    }
+
+    #[test]
+    fn an_answer_kept_from_before_the_model_is_checked_when_opened_again() {
+        let (mut a, key) = explained();
+        assert!(view(&a).explanation().is_some_and(|e| e.guard.is_none()));
+        press(&mut a, KeyCode::Esc);
+        a.update(Msg::ArchLoaded(Ok(Box::new(crate::arch::Analysis {
+            model: crate::arch::model::ArchModel::default(),
+            source: crate::arch::Source::Committed,
+            report: crate::arch::check::CheckReport::default(),
+            files: Vec::new(),
+        }))));
+        let effects = press(&mut a, KeyCode::Char('x'));
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckChange { key: k, .. }] if *k == key),
+            "{effects:?}"
+        );
+        a.update(Msg::ChangeChecked {
+            key,
+            guard: Some(Box::default()),
+        });
+        assert!(view(&a).explanation().is_some_and(|e| e.guard.is_some()));
     }
 
     #[test]

@@ -446,7 +446,11 @@ fn badges_are_checked_for_changes_against_a_model() {
         drift: 0,
         api: 2,
     };
-    let effects = app.update(Msg::EntriesChecked(vec![(wt.id.clone(), badge)]));
+    let effects = app.update(Msg::EntriesChecked(vec![EntryBadge {
+        id: wt.id.clone(),
+        target: wt.target,
+        badge: Some(badge),
+    }]));
     let [Effect::CheckEntries(entries)] = effects.as_slice() else {
         panic!("{effects:?}");
     };
@@ -504,10 +508,46 @@ fn only_the_newest_commits_get_badges_a_pass_at_a_time() {
 }
 
 #[test]
-fn badges_go_when_the_model_they_were_worked_out_against_does() {
+fn an_answer_for_what_a_change_was_is_dropped() {
     let mut app = app(false);
     let (_t, a) = analysis(Some(MODEL));
     app.update(Msg::ArchLoaded(Ok(a)));
+    let old = Target::Commit(git2::Oid::ZERO_SHA1);
+    app.arch
+        .checked
+        .insert("wt".to_owned(), Target::WorkingTree);
+    app.arch.badges.insert("wt".to_owned(), Badge::default());
+    let badge = Badge {
+        violations: 3,
+        drift: 0,
+        api: 0,
+    };
+    app.update(Msg::EntriesChecked(vec![EntryBadge {
+        id: "wt".to_owned(),
+        target: old,
+        badge: Some(badge),
+    }]));
+    assert_eq!(app.arch.badges["wt"], Badge::default(), "moved since");
+    // A change that can't be checked any more loses its badge.
+    app.update(Msg::EntriesChecked(vec![EntryBadge {
+        id: "wt".to_owned(),
+        target: Target::WorkingTree,
+        badge: None,
+    }]));
+    assert!(!app.arch.badges.contains_key("wt"));
+}
+
+#[test]
+fn badges_go_when_the_model_they_were_worked_out_against_does() {
+    let mut app = app(false);
+    let (_t, a) = analysis(Some(MODEL));
+    // The same model, read from the files alone once the file is gone.
+    let mut same = a.clone();
+    same.source = Source::Scan;
+    app.update(Msg::ArchLoaded(Ok(a)));
+    app.arch.badges.insert("c0".to_owned(), Badge::default());
+    app.update(Msg::ArchLoaded(Ok(same)));
+    assert!(app.arch.badges.is_empty(), "no model, no badges");
     app.arch.badges.insert("c0".to_owned(), Badge::default());
     // `.vert/arch.toml` deleted: the files alone describe the repository.
     let (_s, scan) = analysis(None);
@@ -606,7 +646,7 @@ fn a_violation_request_names_the_rule_and_why() {
         reason: "App stays pure.".to_owned(),
     };
     assert_eq!(
-        violation_request(&v),
+        crate::fix::violation_request(&v),
         "This breaks the architecture rule `pure`: app must not use crate::jobs::run (part of jobs), because App stays pure. Remove the dependency without changing behaviour, moving the work to where the rule allows it."
     );
 }
@@ -639,7 +679,11 @@ fn badges_asked_for_against_an_older_model_are_dropped() {
         drift: 0,
         api: 0,
     };
-    let effects = app.update(Msg::EntriesChecked(vec![(Entry::uncommitted().id, badge)]));
+    let effects = app.update(Msg::EntriesChecked(vec![EntryBadge {
+        id: Entry::uncommitted().id,
+        target: Target::WorkingTree,
+        badge: Some(badge),
+    }]));
     assert!(
         app.arch.badges.is_empty(),
         "worked out against the old model"

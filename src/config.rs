@@ -174,7 +174,7 @@ pub struct Config {
     /// How many of the newest commits get ⊘ △ ◇ architecture badges, and
     /// the most changes (uncommitted work, branches, those commits)
     /// checked against the model in one pass.
-    #[arg(long, global = true, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, global = true, default_value_t = crate::app::DEFAULT_ARCH_CHECKS, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_checks: u32,
 }
 

@@ -549,7 +549,7 @@ fn component(out: &mut Detail, app: &App, a: &Analysis, name: &str) {
             let missing = r.drift.iter().any(|d| {
                 d.kind == DriftKind::MissingOwned
                     && d.from.as_deref() == Some(name)
-                    && d.detail.contains(&format!(" owns {owned},"))
+                    && d.item.as_ref() == Some(owned)
             });
             if missing {
                 out.prefixed(
