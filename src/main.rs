@@ -87,6 +87,7 @@ fn run(config: &Config) -> Result<()> {
         config.update_check(),
     );
     app.set_refresh(config.refresh());
+    app.guardrails.max_checks = config.arch_max_checks();
     let explainer = config.explainer(std::env::var_os("PATH").as_deref());
     app.set_explainer(&explainer);
     app.set_agents(config.setting(), config.has_command());
@@ -140,6 +141,7 @@ fn run(config: &Config) -> Result<()> {
             explain: explainer.ok(),
             fix: fixer.ok(),
             agents: vert::explain::agent::Groups::default(),
+            arch: config.arch_settings(),
         },
         tx: tx.clone(),
         gate: Arc::new(InputGate::default()),

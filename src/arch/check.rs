@@ -10,10 +10,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{ArchModel, Matcher, ModelError};
+use super::model::{ArchModel, Matcher, ModelError, is_hidden_path};
 use crate::ast::{self, FileFacts, Language, Sides, StructuralDelta, Symbol};
 use crate::git::FileStatus;
 use crate::git::diff::FileDiff;
+use crate::labels::plural;
 
 /// What kind of boundary a violation breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,6 +90,9 @@ pub struct Drift {
     pub from: Option<String>,
     /// The other component, for an edge.
     pub to: Option<String>,
+    /// The item it is about, for an owned item no file exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// What it is, in words.
     pub detail: String,
 }
@@ -135,7 +139,7 @@ pub struct EdgeFact {
 }
 
 /// Most sample files kept per edge.
-const SAMPLES: usize = 3;
+pub(super) const SAMPLES: usize = 3;
 
 /// What a check found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,11 +176,57 @@ impl CheckReport {
     /// that didn't read everything can't vouch for it).
     #[must_use]
     pub fn passes(&self, strict: bool) -> bool {
-        self.violations.is_empty()
-            && (!strict
-                || (self.drift.is_empty()
-                    && self.skipped_files == 0
-                    && self.unread_files.is_empty()))
+        self.violations.is_empty() && (!strict || (self.drift.is_empty() && self.unchecked() == 0))
+    }
+
+    /// How many files and paths the check couldn't look at. With any, a
+    /// clean report only speaks for what was read.
+    #[must_use]
+    pub const fn unchecked(&self) -> usize {
+        self.skipped_files + self.unread_files.len()
+    }
+
+    /// `claim` (that nothing is wrong) as far as the check can make it:
+    /// with a ✓ when it read everything, else with a `?` and saying so.
+    #[must_use]
+    pub fn clean_claim(&self, claim: &str) -> String {
+        format!("{} {claim}{}", self.clean_mark(), self.clean_scope())
+    }
+
+    /// The mark of a check that found nothing wrong: ✓ only when it read
+    /// everything.
+    #[must_use]
+    pub const fn clean_mark(&self) -> &'static str {
+        if self.unchecked() == 0 { "✓" } else { "?" }
+    }
+
+    /// What a claim that nothing is wrong has to add.
+    pub(super) const fn clean_scope(&self) -> &'static str {
+        if self.unchecked() == 0 {
+            ""
+        } else {
+            " in what was read"
+        }
+    }
+
+    /// What the check couldn't look at, a sentence each: files past
+    /// `--arch-max-files`, and source files it couldn't read.
+    #[must_use]
+    pub fn left_out(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.skipped_files > 0 {
+            lines.push(format!(
+                "{} left out past --arch-max-files",
+                plural(self.skipped_files, "file")
+            ));
+        }
+        if let Some(first) = self.unread_files.first() {
+            lines.push(format!(
+                "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
+                plural(self.unread_files.len(), "path")
+            ));
+        }
+        lines
     }
 
     /// Records the source files that couldn't be read. An owned item may
@@ -295,9 +345,10 @@ impl<'m> Checker<'m> {
         out
     }
 
-    /// The component an import resolved to `target` (a file, or a
-    /// package directory) points into.
-    fn target_component(&self, repo: &ast::Repo, target: &str) -> Option<String> {
+    /// The component a resolved import `target` (a file or directory)
+    /// points into.
+    #[must_use]
+    pub fn target_component(&self, repo: &ast::Repo, target: &str) -> Option<String> {
         self.matcher.component_of(target).or_else(|| {
             repo.is_dir(target)
                 .then(|| repo.representative(target))
@@ -358,6 +409,7 @@ impl<'m> Checker<'m> {
                     line: None,
                     from: None,
                     to: None,
+                    item: None,
                     detail: format!("{path} belongs to no component"),
                 });
             }
@@ -372,6 +424,7 @@ impl<'m> Checker<'m> {
                 line: None,
                 from: Some(from.clone()),
                 to: None,
+                item: None,
                 detail: format!(
                     "{path} is in {from}, and also matches {}",
                     place.also.join(", ")
@@ -458,6 +511,7 @@ impl<'m> Checker<'m> {
                     line,
                     from: Some(edge.from.clone()),
                     to: Some(edge.to.clone()),
+                    item: None,
                     detail: format!(
                         "{} depends on {}, which its allow_components doesn't list ({} imports)",
                         edge.from, edge.to, edge.count
@@ -487,6 +541,7 @@ impl<'m> Checker<'m> {
                         line: None,
                         from: Some(name.clone()),
                         to: None,
+                        item: Some(owned.clone()),
                         detail: format!("{name} owns {owned}, but none of its files exports it"),
                     });
                 }
@@ -500,6 +555,7 @@ impl<'m> Checker<'m> {
                     line: None,
                     from: None,
                     to: None,
+                    item: None,
                     detail: format!(
                         "invariant {} is verified by {file}, which doesn't exist",
                         i.id
@@ -509,20 +565,28 @@ impl<'m> Checker<'m> {
         }
     }
 
+    /// What [`walk`] finds at `root` with this model: listed once for all
+    /// the changes checked there.
+    #[must_use]
+    pub fn walk(&self, root: &Path) -> Walk {
+        walk(root, &self.matcher)
+    }
+
     /// Checks only the files a change touched, as they are after it, and
-    /// lists the public items it added, removed or changed.
+    /// lists the public items it added, removed or changed. `walk` is
+    /// [`Checker::walk`] of `repo`'s root.
     #[must_use]
     pub fn check_change(
         &self,
         repo: &ast::Repo,
+        walk: &Walk,
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
-        // The files the whole-repository walk reads, nothing else. A
-        // deleted file is gone from the walk, so `ignore_paths` alone
-        // judges it: its removed items are still reported.
-        let walk = walk(repo.root(), &self.matcher);
-        let walked: BTreeSet<&String> = walk.files.iter().collect();
+        // The files the whole-repository walk reads, nothing else. A file
+        // the checkout doesn't hold (deleted, or added by a branch or
+        // commit that isn't checked out) can't be asked about, so its path
+        // decides: not hidden, and not in `ignore_paths`.
         // A changed file behind a link or an unreadable directory goes
         // unchecked, and says so.
         let hidden = |path: &str| {
@@ -538,10 +602,15 @@ impl<'m> Checker<'m> {
         let files: Vec<FileDiff> = files
             .iter()
             .filter(|f| {
-                if f.stat.status == FileStatus::Deleted {
-                    !self.matcher.is_ignored(&f.stat.path)
+                let path = &f.stat.path;
+                if walk.files.binary_search(path).is_ok() {
+                    true
+                } else if f.stat.status == FileStatus::Deleted
+                    || std::fs::symlink_metadata(repo.root().join(path)).is_err()
+                {
+                    !is_hidden_path(path) && !self.matcher.is_ignored(path)
                 } else {
-                    walked.contains(&f.stat.path)
+                    false
                 }
             })
             .cloned()
@@ -650,8 +719,9 @@ pub fn cap(mut files: Vec<String>, max: usize) -> (Vec<String>, usize) {
 /// Every file a check may read in the repository at `root`, in name
 /// order: what `ignore::WalkBuilder` walks by default (no hidden files,
 /// nothing `.gitignore`d or in an `.ignore` file) and `matcher` doesn't
-/// ignore. The one answer to which files a check reads, for the whole
-/// repository and for a change alike.
+/// ignore. The answer to which files a check reads, for the whole
+/// repository and for a change alike; only for a file the checkout doesn't
+/// hold does [`Checker::check_change`] go by its path.
 #[must_use]
 pub fn walk(root: &Path, matcher: &Matcher) -> Walk {
     let relative = |p: &Path| {
@@ -660,7 +730,13 @@ pub fn walk(root: &Path, matcher: &Matcher) -> Walk {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
     };
     let mut out = Walk::default();
-    for entry in ignore::WalkBuilder::new(root).build() {
+    // The rule for hidden files is vert's own, as a file that isn't checked
+    // out has to be judged by it too.
+    let files = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(is_hidden_path))
+        .build();
+    for entry in files {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -774,6 +850,7 @@ mod tests {
             line: None,
             from: None,
             to: None,
+            item: None,
             detail: String::new(),
         };
         let mut report = CheckReport {
@@ -1042,7 +1119,10 @@ verified_by = ["src/app.rs", "src/missing.rs"]
     #[test]
     fn lists_repository_files_without_ignored_ones() {
         let t = crate::git::testutil::TestRepo::new();
-        t.write(".gitignore", "target/\n");
+        // Hidden files stay out even when .gitignore asks for one back.
+        t.write(".gitignore", "target/\n!.storybook\n");
+        t.write(".storybook/preview.ts", "");
+        t.write("src/.hidden.rs", "");
         t.write("src/a.rs", "");
         t.write("src/b.rs", "");
         t.write("target/x.rs", "");

@@ -70,6 +70,36 @@ pub const DEFAULT_IGNORE: [&str; 13] = [
     "**/*.d.ts",
 ];
 
+/// Whether `path` is test code by [`TEST_PATHS`], the one rule for it.
+///
+/// ```
+/// assert!(vert::arch::model::is_test_path("src/app/tests.rs"));
+/// assert!(!vert::arch::model::is_test_path("src/app.rs"));
+/// ```
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    static TESTS: std::sync::LazyLock<Option<GlobSet>> = std::sync::LazyLock::new(|| {
+        let mut b = GlobSetBuilder::new();
+        for p in TEST_PATHS {
+            b.add(glob(p).ok()?);
+        }
+        b.build().ok()
+    });
+    TESTS.as_ref().is_some_and(|set| set.is_match(path))
+}
+
+/// Whether `path` is hidden: it, or a directory on it, starts with a dot.
+/// No check reads such a file.
+///
+/// ```
+/// assert!(vert::arch::model::is_hidden_path(".storybook/preview.ts"));
+/// assert!(!vert::arch::model::is_hidden_path("src/app.rs"));
+/// ```
+#[must_use]
+pub fn is_hidden_path(path: &str) -> bool {
+    path.split('/').any(|part| part.starts_with('.'))
+}
+
 /// Test code, which boundaries skip unless they set `include_tests`.
 pub const TEST_PATHS: [&str; 7] = [
     "tests/**",
@@ -317,21 +347,18 @@ impl ArchModel {
                 raw.version
             )]));
         }
-        let strings = |v: Vec<String>| -> Vec<String> {
-            v.into_iter().map(|s| s.trim().to_owned()).collect()
-        };
         let model = Self {
             components: raw
                 .components
                 .into_iter()
                 .map(|(name, c)| {
                     (
-                        name.trim().to_owned(),
+                        name,
                         Component {
-                            paths: strings(c.paths),
-                            role: clean(&c.role),
-                            owns: strings(c.owns),
-                            allow_components: c.allow_components.map(strings),
+                            paths: c.paths,
+                            role: c.role,
+                            owns: c.owns,
+                            allow_components: c.allow_components,
                         },
                     )
                 })
@@ -340,20 +367,20 @@ impl ArchModel {
                 .flows
                 .into_iter()
                 .map(|f| Flow {
-                    id: f.id.trim().to_owned(),
-                    steps: strings(f.steps),
-                    summary: clean(&f.summary),
+                    id: f.id,
+                    steps: f.steps,
+                    summary: f.summary,
                 })
                 .collect(),
             boundaries: raw
                 .boundaries
                 .into_iter()
                 .map(|b| Boundary {
-                    id: b.id.trim().to_owned(),
-                    from: b.from.trim().to_owned(),
-                    forbid_components: strings(b.forbid_components),
-                    forbid_imports: strings(b.forbid_imports),
-                    reason: clean(&b.reason),
+                    id: b.id,
+                    from: b.from,
+                    forbid_components: b.forbid_components,
+                    forbid_imports: b.forbid_imports,
+                    reason: b.reason,
                     include_tests: b.include_tests,
                 })
                 .collect(),
@@ -361,26 +388,91 @@ impl ArchModel {
                 .invariants
                 .into_iter()
                 .map(|i| Invariant {
-                    id: i.id.trim().to_owned(),
-                    scope: strings(i.scope),
-                    rule: clean(&i.rule),
-                    verified_by: strings(i.verified_by),
+                    id: i.id,
+                    scope: i.scope,
+                    rule: i.rule,
+                    verified_by: i.verified_by,
                 })
                 .collect(),
             decisions: raw
                 .decisions
                 .into_iter()
                 .map(|d| Decision {
-                    id: d.id.trim().to_owned(),
-                    summary: clean(&d.summary),
+                    id: d.id,
+                    summary: d.summary,
                 })
                 .collect(),
             ignore_paths: raw
                 .ignore_paths
-                .map_or_else(|| Self::default().ignore_paths, strings),
-        };
+                .unwrap_or_else(|| Self::default().ignore_paths),
+        }
+        .cleaned();
         model.validate()?;
         Ok(model)
+    }
+
+    /// The model with every text in it safe to draw (see [`clean`] for the
+    /// sentences; names, globs and imports are trimmed and lose their
+    /// control characters), whoever wrote it: a repository someone else
+    /// made, or an agent.
+    pub(super) fn cleaned(self) -> Self {
+        let line = |s: String| crate::highlight::sanitize(s.trim());
+        let lines = |v: Vec<String>| -> Vec<String> { v.into_iter().map(line).collect() };
+        Self {
+            components: self
+                .components
+                .into_iter()
+                .map(|(name, c)| {
+                    let c = Component {
+                        paths: lines(c.paths),
+                        role: clean(&c.role),
+                        owns: lines(c.owns),
+                        allow_components: c.allow_components.map(lines),
+                    };
+                    (line(name), c)
+                })
+                .collect(),
+            flows: self
+                .flows
+                .into_iter()
+                .map(|f| Flow {
+                    id: line(f.id),
+                    steps: lines(f.steps),
+                    summary: clean(&f.summary),
+                })
+                .collect(),
+            boundaries: self
+                .boundaries
+                .into_iter()
+                .map(|b| Boundary {
+                    id: line(b.id),
+                    from: line(b.from),
+                    forbid_components: lines(b.forbid_components),
+                    forbid_imports: lines(b.forbid_imports),
+                    reason: clean(&b.reason),
+                    include_tests: b.include_tests,
+                })
+                .collect(),
+            invariants: self
+                .invariants
+                .into_iter()
+                .map(|i| Invariant {
+                    id: line(i.id),
+                    scope: lines(i.scope),
+                    rule: clean(&i.rule),
+                    verified_by: lines(i.verified_by),
+                })
+                .collect(),
+            decisions: self
+                .decisions
+                .into_iter()
+                .map(|d| Decision {
+                    id: line(d.id),
+                    summary: clean(&d.summary),
+                })
+                .collect(),
+            ignore_paths: lines(self.ignore_paths),
+        }
     }
 
     /// The model in its TOML form. `ignore_paths` is written only when it
@@ -663,6 +755,46 @@ impl Matcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_field_keeps_a_control_character() {
+        // No `[`: it would open a class in a glob.
+        let esc = "\\u001bc";
+        let model = ArchModel::from_toml(&format!(
+            r#"
+version = 1
+ignore_paths = ["gen{esc}/**"]
+[components.app]
+paths = ["src/{esc}.rs"]
+role = "r{esc}"
+owns = ["App{esc}"]
+[[flows]]
+id = "f{esc}"
+steps = ["app"]
+summary = "s{esc}"
+[[boundaries]]
+id = "b{esc}"
+from = "app"
+forbid_imports = ["std{esc}"]
+reason = "r{esc}"
+[[invariants]]
+id = "i{esc}"
+rule = "r{esc}"
+verified_by = ["t{esc}"]
+[[decisions]]
+id = "d{esc}"
+summary = "s{esc}"
+"#
+        ))
+        .expect("model");
+        assert_eq!(model.boundaries[0].forbid_imports, ["std·c"]);
+        assert!(!format!("{model:?}").contains("\\u{1b}"), "{model:?}");
+        let refused = ArchModel::from_toml(&format!(
+            "version = 1\n[components.\"a{esc}\"]\npaths = [\"a\"]\n"
+        ))
+        .expect_err("bad name");
+        assert!(!refused.to_string().contains('\u{1b}'), "{refused}");
+    }
 
     pub(crate) const SAMPLE: &str = r#"
 version = 1

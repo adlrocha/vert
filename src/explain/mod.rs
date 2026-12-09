@@ -5,8 +5,16 @@
 //! numbered, and asks for one JSON object back: the intent, a reading order of
 //! steps, an optional diagram, and the concerns worth a human look. Every claim
 //! points at hunks. [`Explanation::validate`] keeps only the pointers that name
-//! real hunks and lists the hunks no step or diagram node covers, which is
+//! real hunks and lists the hunks no behaviour, step or diagram node covers, which is
 //! where a reviewer should look first.
+//!
+//! The answer leads with what a reviewer needs for confidence rather than
+//! a reading order: the behaviours the change alters (and the tests that
+//! check them), how it stands against the repository's invariants, and
+//! what it does to the system's shape. vert grounds it in what it worked
+//! out without the agent ([`Explanation::ground`]): boundary violations come from
+//! [`crate::arch`], and any public item or new dependency between
+//! components the answer never mentions is listed as unaccounted for.
 
 pub mod agent;
 pub mod cache;
@@ -21,13 +29,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::arch::check::EdgeFact;
+use crate::arch::guard::Guard;
+use crate::ast::Symbol;
 use crate::git::FileStatus;
 use crate::git::diff::{FileDiff, LineKind};
 use crate::git::feed::Entry;
 
 /// Bumped whenever the prompt changes, so cached answers to the old one are
 /// not reused.
-const PROMPT_VERSION: &str = "vert-explain-1";
+const PROMPT_VERSION: &str = "vert-explain-2";
 
 /// What went wrong turning an agent's answer into an [`Explanation`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -136,8 +147,125 @@ pub struct Note {
     pub refs: Vec<Ref>,
 }
 
+/// What part of the system a behaviour lives in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BehaviorKind {
+    /// A public interface: functions, endpoints, commands.
+    Api,
+    /// State and how it changes.
+    State,
+    /// Files, network, processes.
+    Io,
+    /// Failures and how they are reported.
+    Error,
+    /// What people see.
+    Ui,
+    /// Anything else.
+    #[default]
+    Internal,
+}
+
+impl BehaviorKind {
+    /// Short label for people.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::State => "state",
+            Self::Io => "io",
+            Self::Error => "error",
+            Self::Ui => "ui",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl From<&str> for BehaviorKind {
+    fn from(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "api" | "interface" => Self::Api,
+            "state" | "data" => Self::State,
+            "io" | "i/o" => Self::Io,
+            "error" | "errors" => Self::Error,
+            "ui" | "display" => Self::Ui,
+            _ => Self::Internal,
+        }
+    }
+}
+
+/// Something the program does differently after the change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Behavior {
+    /// Short title.
+    pub title: String,
+    /// Where it lives.
+    pub kind: BehaviorKind,
+    /// What happened before.
+    pub before: String,
+    /// What happens now.
+    pub after: String,
+    /// The code that makes it.
+    pub refs: Vec<Ref>,
+    /// Tests that check it, by name.
+    pub verified_by_tests: Vec<String>,
+}
+
+/// How a change stands against an invariant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InvariantStatus {
+    /// The change keeps it.
+    Holds,
+    /// The change strains it: worth a look.
+    Tension,
+    /// The change breaks it.
+    Violated,
+    /// The change has nothing to do with it.
+    #[default]
+    NotApplicable,
+}
+
+impl From<&str> for InvariantStatus {
+    fn from(s: &str) -> Self {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "holds" | "held" | "ok" => Self::Holds,
+            "tension" | "strained" | "at_risk" => Self::Tension,
+            "violated" | "broken" | "breaks" => Self::Violated,
+            _ => Self::NotApplicable,
+        }
+    }
+}
+
+impl InvariantStatus {
+    /// Whether a fix may be asked for it: the agent saw it broken or
+    /// strained.
+    #[must_use]
+    pub const fn fixable(self) -> bool {
+        matches!(self, Self::Tension | Self::Violated)
+    }
+}
+
+/// The agent's judgement of the change against one invariant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InvariantCheck {
+    /// The invariant's id.
+    pub id: String,
+    /// The invariant, in a sentence.
+    pub rule: String,
+    /// How the change stands against it.
+    pub status: InvariantStatus,
+    /// Why, in a sentence or two.
+    pub detail: String,
+    /// The code it is about.
+    pub refs: Vec<Ref>,
+}
+
 /// An agent's explanation of a change, checked against the change's diff.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Explanation {
     /// What the change is for and how it gets there.
     pub intent: String,
@@ -147,13 +275,31 @@ pub struct Explanation {
     pub diagram: Option<Diagram>,
     /// Things worth a human look.
     pub concerns: Vec<Note>,
-    /// Hunks no step or diagram node covers.
+    /// Hunks no behaviour, step or diagram node covers.
     pub unexplained: Vec<Ref>,
     /// Pointers the agent gave that name no hunk of this change.
     pub dropped: usize,
     /// Follow-up questions about the change and their answers, oldest
     /// first (see [`question`]).
     pub questions: Vec<question::Question>,
+    /// What the program does differently.
+    pub behaviors: Vec<Behavior>,
+    /// How the change stands against the repository's invariants.
+    pub invariant_checks: Vec<InvariantCheck>,
+    /// How it changes the system's shape, coupling or design debt.
+    pub arch_impact: Option<String>,
+    /// Behaviours no test is said to check, when the change touches code
+    /// outside tests.
+    pub untested_behaviors: usize,
+    /// The deterministic check of the change, shown above the agent's
+    /// words (see [`Explanation::ground`]).
+    pub guard: Option<Box<Guard>>,
+    /// Public items the change added, removed or changed that nothing in
+    /// the answer points at.
+    pub unaccounted_symbols: Vec<(String, Symbol)>,
+    /// New dependencies between components that nothing in the answer
+    /// points at.
+    pub unaccounted_edges: Vec<EdgeFact>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +312,42 @@ struct RawExplanation {
     diagram: Option<RawDiagram>,
     #[serde(default)]
     concerns: Vec<RawNote>,
+    #[serde(default)]
+    behaviors: Vec<RawBehavior>,
+    #[serde(default)]
+    invariant_checks: Vec<RawInvariantCheck>,
+    #[serde(default)]
+    arch_impact: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBehavior {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+    #[serde(default)]
+    refs: Vec<RawRef>,
+    #[serde(default)]
+    verified_by_tests: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawInvariantCheck {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    rule: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    refs: Vec<RawRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,6 +481,13 @@ fn make_ref(file: &FileDiff, hunk: Option<usize>) -> Ref {
 }
 
 impl Explanation {
+    /// How many things the walkthrough leaves out: hunks, public items and
+    /// new dependencies.
+    #[must_use]
+    pub const fn uncovered(&self) -> usize {
+        self.unexplained.len() + self.unaccounted_symbols.len() + self.unaccounted_edges.len()
+    }
+
     /// Parses an agent's answer and checks it against `files`, the diff the
     /// agent was shown. Text around the JSON object (prose, code fences) is
     /// ignored.
@@ -346,12 +535,62 @@ impl Explanation {
                 refs: resolve.many(&n.refs),
             })
             .collect();
-        let covered = steps.iter().flat_map(|s| &s.refs).chain(
-            diagram
-                .iter()
-                .flat_map(|d| d.nodes.iter().flat_map(|n| &n.refs)),
-        );
+        let behaviors: Vec<Behavior> = raw
+            .behaviors
+            .iter()
+            .filter(|b| !b.title.trim().is_empty())
+            .map(|b| Behavior {
+                title: clean(&b.title),
+                kind: BehaviorKind::from(b.kind.as_str()),
+                before: clean(&b.before),
+                after: clean(&b.after),
+                refs: resolve.many(&b.refs),
+                verified_by_tests: b
+                    .verified_by_tests
+                    .iter()
+                    .map(|t| clean(t))
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+            })
+            .collect();
+        let invariant_checks = raw
+            .invariant_checks
+            .iter()
+            .filter(|c| !c.id.trim().is_empty())
+            .map(|c| InvariantCheck {
+                id: clean(&c.id),
+                rule: clean(&c.rule),
+                status: InvariantStatus::from(c.status.as_str()),
+                detail: clean(&c.detail),
+                refs: resolve.many(&c.refs),
+            })
+            .collect();
+        let arch_impact = raw
+            .arch_impact
+            .as_deref()
+            .map(clean)
+            .filter(|a| !a.is_empty());
+        let covered = steps
+            .iter()
+            .flat_map(|s| &s.refs)
+            .chain(behaviors.iter().flat_map(|b| &b.refs))
+            .chain(
+                diagram
+                    .iter()
+                    .flat_map(|d| d.nodes.iter().flat_map(|n| &n.refs)),
+            );
         let unexplained = unexplained(files, covered);
+        let logic = files
+            .iter()
+            .any(|f| !crate::arch::model::is_test_path(&f.stat.path));
+        let untested_behaviors = if logic {
+            behaviors
+                .iter()
+                .filter(|b| b.verified_by_tests.is_empty())
+                .count()
+        } else {
+            0
+        };
         Ok(Self {
             intent,
             steps,
@@ -360,8 +599,111 @@ impl Explanation {
             unexplained,
             dropped: resolve.dropped,
             questions: Vec::new(),
+            behaviors,
+            invariant_checks,
+            arch_impact,
+            untested_behaviors,
+            guard: None,
+            unaccounted_symbols: Vec::new(),
+            unaccounted_edges: Vec::new(),
         })
     }
+
+    /// Every code pointer of the answer: steps, behaviours, diagram nodes,
+    /// concerns and invariant checks.
+    fn pointers(&self) -> impl Iterator<Item = &Ref> {
+        self.steps
+            .iter()
+            .flat_map(|s| &s.refs)
+            .chain(self.behaviors.iter().flat_map(|b| &b.refs))
+            .chain(
+                self.diagram
+                    .iter()
+                    .flat_map(|d| d.nodes.iter().flat_map(|n| &n.refs)),
+            )
+            .chain(self.concerns.iter().flat_map(|n| &n.refs))
+            .chain(self.invariant_checks.iter().flat_map(|c| &c.refs))
+    }
+
+    /// Attaches `guard`, the deterministic check of the change whose diff
+    /// is `files`, and lists what it found that the answer never points
+    /// at: public items changed, and new dependencies between components,
+    /// in a hunk no claim names (a claim naming a whole file covers all of
+    /// it).
+    ///
+    /// ```
+    /// use vert::arch::guard::Guard;
+    /// use vert::ast::{Symbol, SymbolKind};
+    /// let mut e = vert::explain::Explanation { intent: "x".into(), ..Default::default() };
+    /// let mut guard = Guard::default();
+    /// let symbol = Symbol { kind: SymbolKind::Function, name: "f".into(), signature: "fn f()".into(), line: 1 };
+    /// guard.delta.added_symbols.push(("src/a.rs".into(), symbol));
+    /// e.ground(Some(guard), &[]);
+    /// assert_eq!(e.unaccounted_symbols.len(), 1);
+    /// assert!(e.guard.is_some());
+    /// ```
+    pub fn ground(&mut self, guard: Option<Guard>, files: &[FileDiff]) {
+        let Some(guard) = guard else {
+            self.guard = None;
+            self.unaccounted_symbols.clear();
+            self.unaccounted_edges.clear();
+            return;
+        };
+        let named: BTreeSet<(String, Option<usize>)> =
+            self.pointers().map(|r| (r.path.clone(), r.hunk)).collect();
+        // Whether a claim names `path` whole, or the hunk holding `line`
+        // (of the old file when `old`).
+        let covered = |path: &str, line: usize, old: bool| {
+            named.contains(&(path.to_owned(), None))
+                || hunk_at(files, path, line, old)
+                    .is_some_and(|h| named.contains(&(path.to_owned(), Some(h))))
+        };
+        let d = &guard.delta;
+        self.unaccounted_symbols = d
+            .added_symbols
+            .iter()
+            .map(|(p, s)| (p, s, false))
+            .chain(d.removed_symbols.iter().map(|(p, s)| (p, s, true)))
+            .chain(d.changed_symbols.iter().map(|(p, _, new)| (p, new, false)))
+            .filter(|(path, s, old)| !covered(path, s.line, *old))
+            .map(|(p, s, _)| (p.clone(), s.clone()))
+            .collect();
+        self.unaccounted_edges = guard
+            .new_edges
+            .iter()
+            .filter(|e| {
+                !e.samples.iter().any(|s| {
+                    s.rsplit_once(':').is_some_and(|(path, line)| {
+                        line.parse().is_ok_and(|line| covered(path, line, false))
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        self.guard = Some(Box::new(guard));
+    }
+}
+
+/// The index of the hunk of `path` in `files` that holds `line` of the
+/// new file (of the old one when `old`), if any does.
+///
+/// ```
+/// let files = vert::git::diff::parse(
+///     "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n x\n+y\n@@ -9 +10 @@\n-z\n+w\n",
+/// ).expect("diff");
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 2, false), Some(0));
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 9, true), Some(1));
+/// assert_eq!(vert::explain::hunk_at(&files, "a.rs", 5, false), None);
+/// ```
+#[must_use]
+pub fn hunk_at(files: &[FileDiff], path: &str, line: usize, old: bool) -> Option<usize> {
+    let line = u32::try_from(line).ok()?;
+    let file = files.iter().find(|f| f.stat.path == path)?;
+    file.hunks.iter().position(|h| {
+        h.lines
+            .iter()
+            .any(|l| if old { l.old_no } else { l.new_no } == Some(line))
+    })
 }
 
 /// Agent text made safe to draw: trimmed, with tabs expanded and control
@@ -522,7 +864,10 @@ Answer with ONLY one JSON object, no prose and no code fences, in this shape:
     "nodes": [{"id": "string", "label": "string", "change": "added | changed | removed | same", "refs": [REF]}],
     "edges": [{"from": "node id", "to": "node id", "label": "string", "change": "added | changed | removed | same"}]
   },
-  "concerns": [{"text": "string", "refs": [REF]}]
+  "concerns": [{"text": "string", "refs": [REF]}],
+  "behaviors": [{"title": "string", "kind": "api | state | io | error | ui | internal", "before": "string", "after": "string", "refs": [REF], "verified_by_tests": ["test name"]}],
+  "invariant_checks": [{"id": "invariant id", "rule": "string", "status": "holds | tension | violated | not_applicable", "detail": "string", "refs": [REF]}],
+  "arch_impact": "string" or null
 }
 REF is {"file": "path exactly as listed below", "hunk": hunk number as listed below}. Leave out "hunk" to mean the whole file.
 
@@ -531,6 +876,10 @@ Rules:
 - steps: the order in which a person should read the change, from 1 to 7 steps. Each has a short title, one to three sentences on the logic (why, not a restatement of the code), and refs to the hunks it covers. Between them the steps should cover every hunk that matters.
 - diagram: include one only when a picture makes the change easier to understand; otherwise null. Pick the kind that fits: "components" for parts and how they talk, "states" when states or transitions change, "flow" for a sequence of calls or data flow, "data" for data shapes. Use at most 8 nodes. Mark what the change added, changed or removed; use "same" for unchanged context that the picture needs. Node refs point at where the node is implemented in this diff.
 - concerns: what a reviewer should double-check, such as behaviour that does not match the stated intent, changes nobody asked for, or risky edge cases. Use an empty list when there are none. Do not invent problems.
+- behaviors: what the program does differently after the change, as a person or caller would notice it, most important first. For each, what happened before and what happens now, the hunks that make it, and the names of the tests in the change or the repository that check it (an empty list when none does; do not invent test names).
+- invariant_checks: one entry per invariant listed under "Architecture" below, judging the change against it. Say "violated" only with a concrete reason, "tension" when the change strains it, "not_applicable" when it has nothing to do with it. Use an empty list when no invariants are listed.
+- arch_impact: one or two sentences on how the change affects the system's shape: new dependencies, coupling, layering or design debt. null when it changes none of that.
+- Facts under "What vert found" were worked out from the code and are correct: explain them, do not dispute them. Point a behavior, step or concern at each public item or new dependency listed there.
 - Only refer to the files and hunks listed below."#;
 
 /// How to ask for explanations.
@@ -583,7 +932,8 @@ impl Explainer {
             .label(agent::Access::ReadOnly, self.model.as_deref())
     }
 
-    /// Explains `entry`, whose diff is `files`, running the agent in `dir`
+    /// Explains `entry`, whose diff is `files` and whose place in the
+    /// architecture is `context` (see [`prompt`]), running the agent in `dir`
     /// and tracking it in `groups`. A cached answer is used unless `fresh`.
     ///
     /// # Errors
@@ -591,13 +941,12 @@ impl Explainer {
     /// cannot be used.
     pub fn explain(
         &self,
-        entry: &Entry,
-        files: &[FileDiff],
+        (entry, files, context): (&Entry, &[FileDiff], Option<&str>),
         dir: &Path,
         fresh: bool,
         groups: &agent::Groups,
     ) -> Result<Answer, String> {
-        let prompt = prompt(entry, files, self.max_diff_bytes);
+        let prompt = prompt(entry, files, self.max_diff_bytes, context);
         let model = self.model.as_deref().unwrap_or_default();
         // The prompt leaves out hunk bodies past the budget, so the full
         // diff is part of the key too.
@@ -640,13 +989,25 @@ impl Explainer {
 
 /// Builds the prompt for `entry`, whose diff is `files`. Hunk bodies stop
 /// once the diff passes `max_diff_bytes`; their headers are still listed so
-/// the agent can refer to them and read the files itself.
+/// the agent can refer to them and read the files itself. `context` is the
+/// part of the architecture model the change touches with what vert found,
+/// or the repository's agent notes when it has no model, if any.
 #[must_use]
-pub fn prompt(entry: &Entry, files: &[FileDiff], max_diff_bytes: usize) -> String {
+pub fn prompt(
+    entry: &Entry,
+    files: &[FileDiff],
+    max_diff_bytes: usize,
+    context: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(max_diff_bytes.min(1 << 20) + INSTRUCTIONS.len() + 1024);
     out.push_str(PROMPT_VERSION);
     out.push_str("\n\n");
     out.push_str(INSTRUCTIONS);
+    if let Some(context) = context.map(str::trim).filter(|c| !c.is_empty()) {
+        out.push_str("\n\n# Architecture\n\n");
+        out.push_str(context);
+        out.push('\n');
+    }
     describe_change(&mut out, entry, files, max_diff_bytes);
     out
 }
@@ -895,9 +1256,191 @@ mod tests {
     }
 
     #[test]
+    fn reads_behaviours_and_invariant_checks_and_grounds_them() {
+        use crate::arch::check::EdgeFact;
+        use crate::arch::guard::Guard;
+        use crate::ast::{StructuralDelta, Symbol, SymbolKind};
+
+        let files = sample();
+        let answer = r#"{
+          "intent": "Retry.",
+          "arch_impact": "  Couples a to b.  ",
+          "behaviors": [
+            {"title": "Retries", "kind": "io", "before": "fails", "after": "retries",
+             "refs": [{"file": "src/a.rs", "hunk": 1}, {"file": "gone.rs"}], "verified_by_tests": ["retries_twice"]},
+            {"title": "Logs", "kind": "weird", "refs": [{"file": "src/a.rs", "hunk": 2}]},
+            {"title": "", "kind": "api"}
+          ],
+          "invariant_checks": [
+            {"id": "pure", "rule": "No I/O", "status": "Violated", "detail": "reads a file", "refs": [{"file": "src/a.rs"}]},
+            {"id": "x", "status": "tension"},
+            {"id": "y", "status": "not_applicable"},
+            {"id": "z", "status": "holds"},
+            {"id": "", "status": "holds"},
+            {"id": "w", "status": "unsure"}
+          ]
+        }"#;
+        let mut e = Explanation::validate(answer, &files).expect("valid");
+        assert_eq!(e.arch_impact.as_deref(), Some("Couples a to b."));
+        assert_eq!(e.behaviors.len(), 2, "untitled behaviours are dropped");
+        assert_eq!(e.behaviors[0].kind, BehaviorKind::Io);
+        assert_eq!(
+            e.behaviors[1].kind,
+            BehaviorKind::Internal,
+            "unknown kinds read as internal"
+        );
+        assert_eq!(e.behaviors[0].refs.len(), 1, "bad pointers are dropped");
+        assert_eq!(e.dropped, 1);
+        assert_eq!(e.untested_behaviors, 1);
+        let statuses: Vec<_> = e.invariant_checks.iter().map(|c| c.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                InvariantStatus::Violated,
+                InvariantStatus::Tension,
+                InvariantStatus::NotApplicable,
+                InvariantStatus::Holds,
+                InvariantStatus::NotApplicable,
+            ]
+        );
+        assert!(InvariantStatus::Tension.fixable() && !InvariantStatus::Holds.fixable());
+        // Behaviours' pointers count: only the renamed file is unexplained.
+        assert!(
+            e.unexplained.iter().all(|r| r.path != "src/a.rs"),
+            "{:?}",
+            e.unexplained
+        );
+
+        let symbol = |name: &str| Symbol {
+            kind: SymbolKind::Function,
+            name: name.to_owned(),
+            signature: format!("fn {name}()"),
+            line: 1,
+        };
+        let edge = |sample: &str| EdgeFact {
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            count: 1,
+            samples: vec![sample.to_owned()],
+            first: None,
+        };
+        let guard = Guard {
+            delta: StructuralDelta {
+                added_symbols: vec![
+                    ("src/a.rs".to_owned(), symbol("named")),
+                    ("src/z.rs".to_owned(), symbol("silent")),
+                ],
+                removed_symbols: vec![("src/y.rs".to_owned(), symbol("dropped"))],
+                changed_symbols: vec![("src/x.rs".to_owned(), symbol("old"), symbol("new"))],
+                ..StructuralDelta::default()
+            },
+            new_edges: vec![edge("src/a.rs:3"), edge("src/z.rs:1")],
+            ..Guard::default()
+        };
+        e.ground(Some(guard), &files);
+        let unaccounted: Vec<&str> = e
+            .unaccounted_symbols
+            .iter()
+            .map(|(_, s)| s.name.as_str())
+            .collect();
+        assert_eq!(unaccounted, ["silent", "dropped", "new"]);
+        assert_eq!(e.unaccounted_edges, [edge("src/z.rs:1")]);
+        assert!(e.guard.is_some());
+        e.ground(None, &files);
+        assert!(
+            e.guard.is_none() && e.unaccounted_symbols.is_empty() && e.unaccounted_edges.is_empty()
+        );
+    }
+
+    #[test]
+    fn a_pointer_accounts_only_for_the_hunk_it_names() {
+        use crate::arch::guard::Guard;
+        use crate::ast::{StructuralDelta, Symbol, SymbolKind};
+
+        let files = crate::git::diff::parse(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-x\n+more\n",
+        )
+        .expect("diff");
+        let answer = r#"{"intent": "x", "steps": [{"title": "s", "refs": [{"file": "src/a.rs", "hunk": 1}]}]}"#;
+        let mut e = Explanation::validate(answer, &files).expect("valid");
+        let at = |line| Symbol {
+            kind: SymbolKind::Function,
+            name: format!("f{line}"),
+            signature: String::new(),
+            line,
+        };
+        let first = files[0].hunks[0]
+            .lines
+            .iter()
+            .find_map(|l| l.new_no)
+            .expect("line");
+        let second = files[0].hunks[1]
+            .lines
+            .iter()
+            .find_map(|l| l.new_no)
+            .expect("line");
+        let guard = Guard {
+            delta: StructuralDelta {
+                added_symbols: vec![
+                    ("src/a.rs".to_owned(), at(first as usize)),
+                    ("src/a.rs".to_owned(), at(second as usize)),
+                ],
+                ..StructuralDelta::default()
+            },
+            ..Guard::default()
+        };
+        e.ground(Some(guard), &files);
+        let left: Vec<usize> = e.unaccounted_symbols.iter().map(|(_, s)| s.line).collect();
+        assert_eq!(left, [second as usize], "the second hunk is never named");
+    }
+
+    #[test]
+    fn test_code_alone_leaves_no_behaviour_untested() {
+        // Test code alone has nothing to test.
+        let mut test_only = sample();
+        "tests/a.rs".clone_into(&mut test_only[0].stat.path);
+        test_only.truncate(1);
+        let answer =
+            r#"{"intent": "t", "behaviors": [{"title": "b", "refs": [{"file": "tests/a.rs"}]}]}"#;
+        assert_eq!(
+            Explanation::validate(answer, &test_only)
+                .expect("valid")
+                .untested_behaviors,
+            0
+        );
+        assert!(
+            crate::arch::model::is_test_path("src/x_test.go")
+                && crate::arch::model::is_test_path("web/a.spec.ts")
+        );
+        assert!(
+            crate::arch::model::is_test_path("src/app/tests.rs")
+                && !crate::arch::model::is_test_path("src/app.rs")
+        );
+    }
+
+    #[test]
+    fn prompts_carry_the_architecture_when_there_is_some() {
+        let p = prompt(
+            &entry(),
+            &sample(),
+            1 << 20,
+            Some("  Component app: pure.  "),
+        );
+        assert!(p.starts_with("vert-explain-2"));
+        assert!(
+            p.contains("# Architecture\n\nComponent app: pure.\n"),
+            "{p}"
+        );
+        let arch = p.find("# Architecture").expect("arch");
+        assert!(arch < p.find("# The change").expect("change"));
+        assert!(!prompt(&entry(), &sample(), 1 << 20, Some("  ")).contains("# Architecture"));
+        assert!(!prompt(&entry(), &sample(), 1 << 20, None).contains("# Architecture"));
+    }
+
+    #[test]
     fn prompts_number_hunks_and_respect_the_budget() {
         let files = sample();
-        let p = prompt(&entry(), &files, 1 << 20);
+        let p = prompt(&entry(), &files, 1 << 20, None);
         assert!(p.starts_with(PROMPT_VERSION));
         assert!(p.contains("0000000 Add retries"), "{p}");
         assert!(p.contains("Because GitHub flakes."));
@@ -906,7 +1449,7 @@ mod tests {
         assert!(p.contains("=== src/new.rs (renamed, +1 -1, from src/old.rs)"));
         assert!(!p.contains("left out"));
 
-        let tight = prompt(&entry(), &files, 10);
+        let tight = prompt(&entry(), &files, 10, None);
         assert!(tight.contains("-old\n+new\n"), "the first hunk fits");
         assert!(tight.contains("--- hunk 2 @@ -9 +9 @@\n(content left out"));
         assert!(tight.contains("Some hunks were left out"));
@@ -916,7 +1459,7 @@ mod tests {
         bin.stat.binary = true;
         bin.stat.status = FileStatus::Added;
         wt.body.clear();
-        let p = prompt(&wt, &[bin], 100);
+        let p = prompt(&wt, &[bin], 100, None);
         assert!(p.contains("Uncommitted changes in the working tree"));
         assert!(p.contains("(added, +1 -1, binary)"));
         let deleted = FileDiff {
@@ -926,7 +1469,7 @@ mod tests {
             },
             hunks: Vec::new(),
         };
-        assert!(prompt(&wt, &[deleted], 100).contains("(deleted"));
+        assert!(prompt(&wt, &[deleted], 100, None).contains("(deleted"));
     }
 
     #[test]
@@ -944,12 +1487,14 @@ mod tests {
         };
         let mut edited = sample();
         edited[0].hunks[0].lines[1].content = "newer".to_owned();
-        assert_eq!(prompt(&entry(), &sample(), 1), prompt(&entry(), &edited, 1));
+        assert_eq!(
+            prompt(&entry(), &sample(), 1, None),
+            prompt(&entry(), &edited, 1, None)
+        );
         let ask = |files: &[FileDiff], intent: &str| {
             std::fs::write(dir.path().join("intent"), intent).expect("write");
             ex.explain(
-                &entry(),
-                files,
+                (&entry(), files, None),
                 dir.path(),
                 false,
                 &agent::Groups::default(),
@@ -997,8 +1542,7 @@ mod tests {
         };
         let run = |ex: &Explainer, fresh| {
             ex.explain(
-                &entry(),
-                &files,
+                (&entry(), &files, None),
                 dir.path(),
                 fresh,
                 &agent::Groups::default(),

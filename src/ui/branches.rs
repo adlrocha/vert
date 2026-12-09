@@ -8,13 +8,15 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use super::feed::chips;
 use super::{
-    Hints, centered, empty_state, highlight, marker, pad, panel, plural, spans_width, spinner,
-    stat_spans, truncate, width,
+    Hints, centered, empty_state, highlight, marker, pad, panel, spans_width, spinner, stat_spans,
+    truncate, width,
 };
 use crate::age::relative;
 use crate::app::{App, PullStatus, Row, RowFilter};
+use crate::git::feed::Entry;
 use crate::git::overlap::{Level, Overlaps};
 use crate::github::Checks;
+use crate::labels::plural;
 use crate::theme;
 
 const HINTS: Hints = &[
@@ -120,8 +122,20 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         .map(|(i, r)| {
             let selected = offset + i == selected;
             let width = usize::from(inner.width);
+            let badge = |e: Option<&Entry>| {
+                e.and_then(|e| app.guardrails.badges.get(&e.id).copied())
+                    .unwrap_or_default()
+            };
+            let badge = Some(badge(r.dirty()).worst(badge(r.changes())));
             highlight(
-                row(r, flag(r, overlaps), columns, selected, width, app.now),
+                row(
+                    r,
+                    (flag(r, overlaps), badge),
+                    columns,
+                    selected,
+                    width,
+                    app.now,
+                ),
                 selected,
                 width,
             )
@@ -283,7 +297,7 @@ fn counts(r: &Row<'_>) -> (u64, u64) {
 
 fn row(
     r: &Row<'_>,
-    marked: Option<(String, Style)>,
+    (marked, badge): (Option<(String, Style)>, Option<crate::arch::guard::Badge>),
     c: Columns,
     selected: bool,
     width_total: usize,
@@ -338,7 +352,7 @@ fn row(
     if show_chips {
         desc_w -= c.chips + 2;
     }
-    let mut desc = Vec::new();
+    let mut desc = super::badge_spans(badge);
     if let Some(p) = r.pull {
         desc.push(Span::styled(
             format!("#{} ", p.number),

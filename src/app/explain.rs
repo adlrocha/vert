@@ -1,7 +1,7 @@
 //! The explain view: an agent's walkthrough of the open change, stacked over
 //! its diff. `x` opens it, `⏎` jumps from a claim to the hunk it is about,
-//! `a` asks the agent a follow-up question, `space` marks concerns for `f`
-//! to fix together, and `r` explains the change again as it is now.
+//! `a` asks the agent a follow-up question, `space` marks concerns and
+//! broken or strained guardrails for `f` to fix together, and `r` explains the change again as it is now.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -21,11 +21,17 @@ use crate::ui::detail::build_diff;
 pub enum Item {
     /// The intent and the diagram.
     Overview,
+    /// What vert's architecture check found, and the agent's judgement
+    /// against the invariants.
+    Guardrails,
+    /// What the program does differently.
+    Behaviors,
     /// A step of the reading order.
     Step(usize),
     /// Everything the agent asks a reviewer to double-check.
     Concerns,
-    /// Hunks nothing explains.
+    /// Blind spots: hunks nothing explains, and public items and new
+    /// dependencies between components nothing accounts for.
     Unexplained,
     /// A follow-up question and its answer.
     Question(usize),
@@ -42,10 +48,11 @@ pub enum Status {
     Failed(String),
 }
 
-/// Which side of the explain view has focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which side of the explain view (or the Arch tab) has focus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Pane {
     /// The outline of items.
+    #[default]
     Outline,
     /// The selected item's text and code pointers.
     Detail,
@@ -80,8 +87,8 @@ pub struct ExplainView {
     pub rows: usize,
     /// A follow-up question being written.
     pub question: Option<String>,
-    /// Concerns marked to fix together, by [`concern_key`], so a mark stays
-    /// with its concern when an explanation asked again reorders them.
+    /// Concerns and guardrails marked to fix together, by their keys in
+    /// [`super::fix::Concerns`], so a mark stays with its own when an explanation asked again reorders them.
     pub marked: BTreeSet<String>,
     /// The explanation being asked again (`r`), while the change as it is
     /// now loads.
@@ -109,6 +116,80 @@ pub struct Stop<'a> {
     pub pointer: Option<&'a Ref>,
     /// The concern it belongs to, on *Concerns*.
     pub concern: Option<usize>,
+    /// The guardrail it is, on *Guardrails*: an index into [`guard_marks`].
+    pub guard: Option<usize>,
+}
+
+/// A boundary violation or a strained invariant, on *Guardrails*: what can
+/// be marked and fixed like a concern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardMark {
+    /// What its mark and fix status are kept by.
+    pub key: String,
+    /// The file it is in, if known.
+    pub path: Option<String>,
+    /// The line, if known.
+    pub line: Option<usize>,
+    /// The hunk (0-based, of `path`) it points at, if it names one.
+    pub hunk: Option<usize>,
+    /// What a fix of it asks the agent.
+    pub request: String,
+}
+
+/// The mark key of the boundary violation `v`, the same wherever it is
+/// drawn or fixed.
+#[must_use]
+pub fn violation_key(v: &crate::arch::check::Violation) -> String {
+    format!("rule:{}@{}:{}:{}", v.rule, v.path, v.line, v.import)
+}
+
+/// The mark key of the invariant judgement `c`.
+#[must_use]
+pub fn invariant_key(c: &crate::explain::InvariantCheck) -> String {
+    format!("invariant:{}", c.id)
+}
+
+/// A guardrail that can be marked and fixed.
+enum Markable<'a> {
+    Violation(&'a crate::arch::check::Violation),
+    Invariant(&'a crate::explain::InvariantCheck),
+}
+
+/// The guardrails of `e` that can be marked and fixed, in display order:
+/// each boundary violation vert found, then each invariant the agent saw
+/// violated or strained. [`guard_marks`] and [`stops`] both follow it, so
+/// an index means the same guardrail in either.
+fn markable(e: &Explanation) -> impl Iterator<Item = Markable<'_>> {
+    let violations = e.guard.iter().flat_map(|g| &g.report.violations);
+    let invariants = e.invariant_checks.iter().filter(|c| c.status.fixable());
+    violations
+        .map(Markable::Violation)
+        .chain(invariants.map(Markable::Invariant))
+}
+
+/// What marking and fixing needs of each guardrail of `e` that allows it:
+/// the boundary violations vert found, then the invariants the agent saw
+/// violated or strained.
+#[must_use]
+pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
+    markable(e)
+        .map(|m| match m {
+            Markable::Violation(v) => GuardMark {
+                key: violation_key(v),
+                path: Some(v.path.clone()),
+                line: Some(v.line),
+                hunk: None,
+                request: crate::fix::violation_request(v),
+            },
+            Markable::Invariant(c) => GuardMark {
+                key: invariant_key(c),
+                path: c.refs.first().map(|r| r.path.clone()),
+                line: None,
+                hunk: c.refs.first().and_then(|r| r.hunk),
+                request: crate::fix::invariant_request(c),
+            },
+        })
+        .collect()
 }
 
 impl ExplainView {
@@ -158,23 +239,22 @@ impl ExplainView {
     }
 
     fn select(&mut self, delta: isize) {
-        let len = self.stops().len();
-        self.target = if len == 0 {
-            0
-        } else {
-            self.target.saturating_add_signed(delta).min(len - 1)
-        };
+        self.target = super::step(self.target, delta, self.stops().len());
     }
 }
 
-/// The outline of `e`: the overview, each step, then concerns and the
-/// unexplained hunks when there are any, then the follow-up questions.
+/// The outline of `e`: the overview, the guardrails (which say so when
+/// nothing was checked), the behaviours when there are any, each step, then concerns and the blind spots (hunks,
+/// public items and new dependencies nothing accounts for) when there are
+/// any, then the follow-up questions.
 #[must_use]
 pub fn items(e: &Explanation) -> Vec<Item> {
-    std::iter::once(Item::Overview)
+    [Item::Overview, Item::Guardrails]
+        .into_iter()
+        .chain((!e.behaviors.is_empty()).then_some(Item::Behaviors))
         .chain((0..e.steps.len()).map(Item::Step))
         .chain((!e.concerns.is_empty()).then_some(Item::Concerns))
-        .chain((!e.unexplained.is_empty()).then_some(Item::Unexplained))
+        .chain((e.uncovered() > 0).then_some(Item::Unexplained))
         .chain((0..e.questions.len()).map(Item::Question))
         .collect()
 }
@@ -208,6 +288,18 @@ pub fn stops(e: &Explanation, item: Item) -> Vec<Stop<'_>> {
             .get(i)
             .map_or_else(Vec::new, |s| s.refs.iter().collect())),
         Item::Unexplained => at(e.unexplained.iter().collect()),
+        Item::Behaviors => at(e.behaviors.iter().flat_map(|b| &b.refs).collect()),
+        Item::Guardrails => markable(e)
+            .enumerate()
+            .map(|(i, m)| Stop {
+                pointer: match m {
+                    Markable::Violation(_) => None,
+                    Markable::Invariant(c) => c.refs.first(),
+                },
+                concern: None,
+                guard: Some(i),
+            })
+            .collect(),
         Item::Question(i) => at(e
             .questions
             .get(i)
@@ -225,6 +317,7 @@ pub fn stops(e: &Explanation, item: Item) -> Vec<Stop<'_>> {
                 pointers.into_iter().map(move |pointer| Stop {
                     pointer,
                     concern: Some(i),
+                    guard: None,
                 })
             })
             .collect(),
@@ -237,6 +330,7 @@ fn at(refs: Vec<&Ref>) -> Vec<Stop<'_>> {
         .map(|r| Stop {
             pointer: Some(r),
             concern: None,
+            guard: None,
         })
         .collect()
 }
@@ -270,7 +364,7 @@ pub struct ExplainState {
     /// The agent's name, or why explanations are unavailable.
     pub agent: Option<Result<String, String>>,
     /// Answers by [`diff_key`], kept while vert runs.
-    answers: HashMap<u64, Kept>,
+    pub(super) answers: HashMap<u64, Kept>,
     /// Diffs an agent is working on.
     asking: HashSet<u64>,
     /// Since when an agent has been answering a question about a diff; one
@@ -285,8 +379,9 @@ pub struct ExplainState {
     /// The last reload (`r`) started, numbering them.
     reloads: u64,
     /// The last explain view left, to come back to where it was.
-    parked: Option<Box<ExplainView>>,
-    /// Fixes asked for concerns, by [`diff_key`] and [`concern_key`].
+    pub(super) parked: Option<Box<ExplainView>>,
+    /// Fixes asked for concerns and guardrails, by [`diff_key`] and their
+    /// keys in [`super::fix::Concerns`].
     fixes: HashMap<u64, BTreeMap<String, ConcernFix>>,
 }
 
@@ -337,14 +432,15 @@ impl ExplainState {
         self.start_question(key, now);
     }
 
-    /// The fixes asked for concerns of the diff `key`, by concern.
+    /// The fixes asked for concerns and guardrails of the diff `key`, by
+    /// their keys in [`super::fix::Concerns`].
     #[must_use]
     pub fn concern_fixes(&self, key: u64) -> Option<&BTreeMap<String, ConcernFix>> {
         self.fixes.get(&key)
     }
 
-    /// The fix asked for the concern of the diff `key` whose
-    /// [`concern_key`] is `concern`, if any.
+    /// The fix asked for the concern or guardrail of the diff `key` whose key
+    /// in [`super::fix::Concerns`] is `concern`, if any.
     #[must_use]
     pub fn concern_fix(&self, key: u64, concern: &str) -> Option<&ConcernFix> {
         self.fixes.get(&key)?.get(concern)
@@ -424,7 +520,12 @@ impl App {
         let key = diff_key(&entry, &files);
         if let Some(view) = self.explain.parked.take_if(|v| v.key == key) {
             self.views.push(View::Explain(view));
-            return Vec::new();
+            // The check it shows is the current model's, once there is one.
+            self.ground_explanations(key);
+            return self
+                .request_change_check(key, &entry, &files, false)
+                .into_iter()
+                .collect();
         }
         let (status, agent) = match self.explain.answers.get(&key) {
             Some((e, cached, by)) => (
@@ -433,9 +534,12 @@ impl App {
             ),
             None => (Status::Asking(self.now), agent),
         };
-        let effects = match status {
+        let effects = match &status {
             Status::Asking(_) => self.ask(key, &entry, &files, false),
-            Status::Ready(..) | Status::Failed(_) => Vec::new(),
+            Status::Ready(..) | Status::Failed(_) => self
+                .request_change_check(key, &entry, &files, false)
+                .into_iter()
+                .collect(),
         };
         self.views.push(View::Explain(Box::new(ExplainView {
             key,
@@ -453,21 +557,31 @@ impl App {
             marked: BTreeSet::new(),
             reload: None,
         })));
+        self.ground_explanations(key);
         effects
     }
 
     /// Asks the agent about a diff, unless it is already working on it.
     fn ask(&mut self, key: u64, entry: &Entry, files: &[FileDiff], fresh: bool) -> Vec<Effect> {
-        if self.explain.asking.insert(key) {
-            vec![Effect::Explain {
-                key,
-                entry: Box::new(self.rooted(entry)),
-                files: files.to_vec(),
-                fresh,
-            }]
-        } else {
-            Vec::new()
+        if !self.explain.asking.insert(key) {
+            return Vec::new();
         }
+        let entry = Box::new(self.rooted(entry));
+        let mut effects = vec![Effect::Explain {
+            key,
+            entry: entry.clone(),
+            files: files.to_vec(),
+            fresh,
+            model: self
+                .guardrails
+                .model
+                .as_ref()
+                .map(|(m, _)| std::sync::Arc::clone(m)),
+        }];
+        // Shown while the agent works; the check is instant and offline,
+        // and needs a model.
+        effects.extend(self.request_change_check(key, &entry, files, fresh));
+        effects
     }
 
     /// An agent answered about the diff `key`.
@@ -511,6 +625,9 @@ impl App {
             view.scroll = 0;
             shown = true;
         }
+        // The answer is grounded in the current model's check of the
+        // diff, not in whatever held when it was asked for.
+        self.ground_explanations(key);
         // One for a diff since explained again is superseded: kept, unsaid.
         if !shown && !self.explain.moved.contains_key(&key) {
             self.notice = Some(match result {
@@ -551,7 +668,21 @@ impl App {
             (KeyCode::PageDown, _) => scroll(v, half * 2),
             (KeyCode::PageUp, _) => scroll(v, -half * 2),
             (KeyCode::Enter | KeyCode::Char('o'), _) => {
-                if let Some(r) = v.stop().and_then(|s| s.pointer).cloned() {
+                let stop = v.stop();
+                let place = stop.and_then(|s| s.pointer).cloned().or_else(|| {
+                    let i = stop?.guard?;
+                    let mark = guard_marks(v.explanation()?).into_iter().nth(i)?;
+                    let path = mark.path?;
+                    let hunk = mark
+                        .hunk
+                        .or_else(|| crate::explain::hunk_at(&v.files, &path, mark.line?, false));
+                    Some(Ref {
+                        path,
+                        hunk,
+                        label: String::new(),
+                    })
+                });
+                if let Some(r) = place {
                     self.jump(&r);
                 }
             }
@@ -740,23 +871,32 @@ impl App {
         self.ask(key, entry, &files, true)
     }
 
-    /// `space` on *Concerns*: marks the concern under the cursor to fix, or
-    /// unmarks it.
+    /// `space` on *Concerns* or *Guardrails*: marks the concern or guardrail
+    /// under the cursor to fix, or unmarks it.
     fn toggle_mark(&mut self) {
         let Some(View::Explain(v)) = self.views.last_mut() else {
             return;
         };
-        let Some(i) = v.stop().and_then(|s| s.concern) else {
-            if v.explanation().is_some() {
-                self.notice = Some("Marking is for concerns: select one first".to_owned());
+        let stop = v.stop();
+        let concern = match (stop.and_then(|s| s.concern), stop.and_then(|s| s.guard)) {
+            (Some(i), _) => v
+                .explanation()
+                .and_then(|e| e.concerns.get(i))
+                .map(concern_key)
+                .unwrap_or_default(),
+            (None, Some(i)) => v
+                .explanation()
+                .and_then(|e| guard_marks(e).into_iter().nth(i))
+                .map(|m| m.key)
+                .unwrap_or_default(),
+            (None, None) => {
+                if v.explanation().is_some() {
+                    self.notice =
+                        Some("Marking is for concerns and guardrails: select one first".to_owned());
+                }
+                return;
             }
-            return;
         };
-        let concern = v
-            .explanation()
-            .and_then(|e| e.concerns.get(i))
-            .map(concern_key)
-            .unwrap_or_default();
         if matches!(
             self.explain.concern_fix(v.key, &concern),
             Some(ConcernFix::Fixing { .. })
@@ -1034,6 +1174,7 @@ mod tests {
             unexplained: vec![r("docs/x.md", Some(0))],
             dropped: 0,
             questions: Vec::new(),
+            ..Explanation::default()
         }
     }
 
@@ -1044,6 +1185,7 @@ mod tests {
             items(&e),
             [
                 Item::Overview,
+                Item::Guardrails,
                 Item::Step(0),
                 Item::Step(1),
                 Item::Concerns,
@@ -1079,7 +1221,16 @@ mod tests {
             unexplained: Vec::new(),
             ..e
         };
-        assert_eq!(items(&bare), [Item::Overview, Item::Step(0), Item::Step(1)]);
+        // The guardrails stay, to say why there are none.
+        assert_eq!(
+            items(&bare),
+            [
+                Item::Overview,
+                Item::Guardrails,
+                Item::Step(0),
+                Item::Step(1)
+            ]
+        );
         assert_eq!(targets(&bare, Item::Overview), [] as [&Ref; 0]);
     }
     use crossterm::event::{KeyEventKind, KeyEventState};
@@ -1235,6 +1386,195 @@ mod tests {
     }
 
     #[test]
+    fn vert_checks_the_change_against_a_model_while_the_agent_works() {
+        let modelled = || {
+            Box::new(crate::arch::Analysis {
+                model: crate::arch::model::ArchModel::default(),
+                source: crate::arch::Source::Committed,
+                report: crate::arch::check::CheckReport::default(),
+                files: Vec::new(),
+            })
+        };
+        // The model came first: both go out together, with it, even when
+        // the file has stopped parsing since.
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        a.update(Msg::ArchLoaded(Ok(modelled())));
+        a.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
+        let effects = press(&mut a, KeyCode::Char('x'));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    Effect::Explain { model: Some(_), .. },
+                    Effect::CheckChange { .. }
+                ]
+            ),
+            "{effects:?}"
+        );
+        // The model came after `x`: the open explanation is checked then.
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        let key = asked(&press(&mut a, KeyCode::Char('x')), false);
+        let effects = a.update(Msg::ArchLoaded(Ok(modelled())));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        // Once only.
+        let effects = a.update(Msg::ArchLoaded(Ok(modelled())));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { .. }))
+        );
+    }
+
+    /// The model `ignore`ing those paths, as the model read last.
+    fn model_loaded(a: &mut App, ignore: &[&str]) -> Vec<Effect> {
+        let model = crate::arch::model::ArchModel {
+            ignore_paths: ignore.iter().map(|p| (*p).to_owned()).collect(),
+            ..crate::arch::model::ArchModel::default()
+        };
+        a.request_model();
+        a.update(Msg::ModelLoaded(Ok(Some((
+            Box::new(model),
+            crate::arch::Source::Committed,
+        )))))
+    }
+
+    /// The check of `key` against the current model came, with `edges`
+    /// new dependencies.
+    fn checked(a: &mut App, key: u64, edges: usize) {
+        let edge = crate::arch::check::EdgeFact {
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            count: 1,
+            samples: Vec::new(),
+            first: None,
+        };
+        a.update(Msg::ChangeChecked {
+            key,
+            generation: a.guardrails.generation,
+            guard: Some(Box::new(crate::arch::guard::Guard {
+                new_edges: vec![edge; edges],
+                ..crate::arch::guard::Guard::default()
+            })),
+        });
+    }
+
+    fn shown_edges(a: &App) -> Option<usize> {
+        view(a)
+            .explanation()
+            .and_then(|e| e.guard.as_ref())
+            .map(|g| g.new_edges.len())
+    }
+
+    #[test]
+    fn an_answer_from_before_the_model_is_checked_when_it_comes() {
+        let (mut a, key) = explained();
+        assert_eq!(shown_edges(&a), None);
+        press(&mut a, KeyCode::Esc);
+        // Parked, it is checked as soon as the model comes; opening it
+        // again asks nothing more.
+        let effects = model_loaded(&mut a, &[]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        assert_eq!(press(&mut a, KeyCode::Char('x')), []);
+        checked(&mut a, key, 0);
+        assert_eq!(shown_edges(&a), Some(0));
+        // A description that lands has the model read again; a new model
+        // has the open explanation checked against it.
+        let effects = a.update(Msg::ArchBootstrapped(Ok(Box::new(crate::arch::Analysis {
+            model: crate::arch::model::ArchModel::default(),
+            source: crate::arch::Source::Cached,
+            report: crate::arch::check::CheckReport::default(),
+            files: Vec::new(),
+        }))));
+        assert!(effects.contains(&Effect::LoadModel), "{effects:?}");
+        let effects = model_loaded(&mut a, &["gen/**"]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        assert_eq!(shown_edges(&a), None, "the old model's check is gone");
+        checked(&mut a, key, 1);
+        assert_eq!(shown_edges(&a), Some(1));
+    }
+
+    #[test]
+    fn a_kept_answer_is_checked_again_after_the_model_changes() {
+        let (mut a, key) = explained();
+        model_loaded(&mut a, &[]);
+        checked(&mut a, key, 1);
+        // Left, and forgotten as a view: only the kept answer remains.
+        press(&mut a, KeyCode::Esc);
+        a.explain.parked = None;
+        model_loaded(&mut a, &["gen/**"]);
+        let effects = press(&mut a, KeyCode::Char('x'));
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckChange { key: k, .. }] if *k == key),
+            "{effects:?}"
+        );
+        assert_eq!(shown_edges(&a), None, "no rule of the old model is shown");
+    }
+
+    #[test]
+    fn a_diff_s_check_leaves_its_row_s_badge_to_the_badge_pass() {
+        let (mut a, key) = explained();
+        model_loaded(&mut a, &[]);
+        let id = view(&a).entry.id.clone();
+        let fresh = crate::arch::guard::Badge {
+            violations: 1,
+            drift: 0,
+            api: 0,
+            unread: 0,
+        };
+        a.guardrails.badges.insert(id.clone(), fresh);
+        // The diff may be older than what the row points at now.
+        checked(&mut a, key, 0);
+        assert_eq!(a.guardrails.badges[&id], fresh);
+    }
+
+    #[test]
+    fn an_answer_arriving_after_the_check_shows_it() {
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        let key = asked(&press(&mut a, KeyCode::Char('x')), false);
+        // The model and the check come while the agent works.
+        model_loaded(&mut a, &[]);
+        checked(&mut a, key, 2);
+        a.update(Msg::Explained {
+            key,
+            result: Ok(answer(false)),
+        });
+        assert_eq!(shown_edges(&a), Some(2));
+    }
+
+    #[test]
+    fn an_explanation_under_its_diff_is_checked_when_the_model_comes() {
+        let (mut a, key) = explained();
+        // Another view is on top of the explanation.
+        a.views.swap(0, 1);
+        assert!(matches!(a.views.last(), Some(View::Detail(_))));
+        let effects = model_loaded(&mut a, &[]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn asks_once_shows_the_answer_and_jumps_to_code() {
         let mut a = app();
         a.set_explainer(&Ok(pi_for_tests()));
@@ -1259,6 +1599,8 @@ mod tests {
         assert_eq!(view(&a).targets().len(), 2, "diagram nodes with code");
 
         // Step 1 points at src/a.rs hunk 2, then the whole of docs/x.md.
+        press(&mut a, KeyCode::Char('j'));
+        assert_eq!(view(&a).item(), Some(Item::Guardrails));
         press(&mut a, KeyCode::Char('j'));
         assert_eq!(view(&a).item(), Some(Item::Step(0)));
         press(&mut a, KeyCode::Tab);
@@ -1421,6 +1763,7 @@ mod tests {
 
         // An item without code has nothing to select or open.
         press(&mut a, KeyCode::Char('g'));
+        press(&mut a, KeyCode::Char('j'));
         press(&mut a, KeyCode::Char('j'));
         press(&mut a, KeyCode::Char('j'));
         assert_eq!(view(&a).item(), Some(Item::Step(1)));
