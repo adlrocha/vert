@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{Detail, diagram_rows, legend};
+use super::pane::{Detail, diagram_rows, legend, scrolled};
 use super::{
     Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, width, wrap,
 };
@@ -102,7 +102,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
     let mut scroll = app.arch.scroll;
     let mut drawn = detail_lines(app, a, item, pane, scroll..scroll + h);
     // Built for the rows on screen: when the cursor moves them, again.
-    let wanted = scrolled(scroll, h, &drawn, selected);
+    let cursor = selected.and_then(|t| drawn.1.get(t).copied());
+    let wanted = scrolled(scroll, h, drawn.0.len(), cursor);
     if wanted != scroll {
         scroll = wanted;
         drawn = detail_lines(app, a, item, pane, scroll..scroll + h);
@@ -393,25 +394,6 @@ fn flow_diagram(steps: &[String]) -> Diagram {
     }
 }
 
-/// Where the detail pane scrolls to from `scroll`, `h` rows high, so the
-/// selected place of `drawn` shows.
-fn scrolled(
-    scroll: usize,
-    h: usize,
-    (lines, targets): &(Vec<Line<'static>>, Vec<usize>),
-    selected: Option<usize>,
-) -> usize {
-    let mut scroll = scroll;
-    if let Some(&row) = selected.and_then(|t| targets.get(t)) {
-        if row < scroll {
-            scroll = row;
-        } else if h > 0 && row >= scroll + h {
-            scroll = row + 1 - h;
-        }
-    }
-    scroll.min(lines.len().saturating_sub(h.max(1)))
-}
-
 /// The detail pane's lines for `item`, `pane` being its width and selected
 /// place, drawn in full in the rows `window`; with the row of each stop, in
 /// the order [`crate::app::arch_stops`] lists them.
@@ -686,13 +668,8 @@ pub(super) fn draw_overlays(frame: &mut Frame<'_>, area: Rect, app: &App) {
             "It is never committed for you. y replaces it, any other key keeps it.".to_owned(),
         ];
         let w = lines.iter().map(|l| width(l)).max().unwrap_or(0) + 4;
-        let w = u16::try_from(w).unwrap_or(u16::MAX).min(area.width);
-        let rect = Rect {
-            x: area.x + (area.width.saturating_sub(w)) / 2,
-            y: area.y + area.height / 2 - 2.min(area.height / 2),
-            width: w,
-            height: 4.min(area.height),
-        };
+        let w = u16::try_from(w).unwrap_or(u16::MAX);
+        let rect = super::centered(area, w, 4);
         frame.render_widget(ratatui::widgets::Clear, rect);
         let block = panel(true).title(" Write the model ");
         let inner = block.inner(rect);

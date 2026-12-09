@@ -1514,6 +1514,22 @@ mod tests {
     }
 
     #[test]
+    fn a_diff_s_check_leaves_its_row_s_badge_to_the_badge_pass() {
+        let (mut a, key) = explained();
+        model_loaded(&mut a, &[]);
+        let id = view(&a).entry.id.clone();
+        let fresh = crate::arch::guard::Badge {
+            violations: 1,
+            drift: 0,
+            api: 0,
+        };
+        a.guardrails.badges.insert(id.clone(), fresh);
+        // The diff may be older than what the row points at now.
+        checked(&mut a, key, 0);
+        assert_eq!(a.guardrails.badges[&id], fresh);
+    }
+
+    #[test]
     fn an_answer_arriving_after_the_check_shows_it() {
         let mut a = app();
         a.set_explainer(&Ok(pi_for_tests()));

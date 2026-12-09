@@ -62,9 +62,12 @@ pub fn ask(
     groups: &agent::Groups,
 ) -> Result<String, String> {
     let prompt = prompt(model, report, question, explainer.max_diff_bytes);
+    // The prompt leaves out the model past the budget, so all of it is part
+    // of the key too.
     let key = fingerprint([
         &explainer.agent.key(),
         explainer.model.as_deref().unwrap_or_default(),
+        &model.to_toml(),
         prompt.as_str(),
     ]);
     if let Some(saved) = explainer.cache.as_ref().and_then(|c| c.get(key)) {
@@ -157,6 +160,26 @@ mod tests {
             &groups,
         );
         assert_eq!(again, Ok(first));
+        // A model that differs only past the prompt's budget is another one.
+        let runs = dir.path().join("runs");
+        let counting = explainer(
+            &format!("echo x >> {0}; grep -c x {0}", runs.display()),
+            Some(Cache::new(dir.path().join("cache"))),
+        );
+        let mut long = ArchModel {
+            ignore_paths: vec!["x".repeat(2048), "a/**".to_owned()],
+            ..ArchModel::default()
+        };
+        let sent = prompt(&long, &report, "How?", counting.max_diff_bytes);
+        let asked = |m: &ArchModel| ask(&counting, dir.path(), (m, &report), "How?", &groups);
+        assert_eq!(asked(&long).as_deref(), Ok("1"));
+        assert_eq!(asked(&long).as_deref(), Ok("1"), "cached");
+        long.ignore_paths[1] = "b/**".to_owned();
+        assert_eq!(
+            prompt(&long, &report, "How?", counting.max_diff_bytes),
+            sent
+        );
+        assert_eq!(asked(&long).as_deref(), Ok("2"), "asked again");
         let silent = ask(
             &explainer("true", None),
             dir.path(),

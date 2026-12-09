@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::Detail;
+use super::pane::{Detail, scrolled};
 use super::prompt::{SEND, draw_prompt};
 use super::{Hints, clock, panel, spinner, truncate};
 use crate::app::{AnswerView, App};
@@ -96,17 +96,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, v: &mut AnswerView, now: i64, tic
     let h = usize::from(inner.height);
     v.height = h;
     v.rows = out.lines.len();
-    let bottom = out.lines.len().saturating_sub(h.max(1));
-    v.scroll = v.scroll.min(bottom);
-    if v.follow
-        && let Some(&row) = out.targets.get(v.target)
-    {
-        if row < v.scroll {
-            v.scroll = row;
-        } else if h > 0 && row >= v.scroll + h {
-            v.scroll = row + 1 - h;
-        }
-    }
+    let cursor = out.targets.get(v.target).copied().filter(|_| v.follow);
+    v.scroll = scrolled(v.scroll, h, out.lines.len(), cursor);
     let visible: Vec<Line<'static>> = out.lines.into_iter().skip(v.scroll).take(h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }

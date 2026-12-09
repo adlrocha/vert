@@ -286,10 +286,22 @@ fn writing_the_model_asks_before_replacing_the_committed_one() {
     if let Some(a) = app.arch.analysis.as_mut() {
         a.source = Source::Cached;
     }
+    app.guardrails.model = Some((Arc::new(model.clone()), Source::Cached));
     assert_eq!(
         press(&mut app, KeyCode::Char('w')),
         [Effect::ExportArch(Box::new(model.clone()))]
     );
+    // Unless the file may have come since: something changed unread, or
+    // the model alone was read and is the committed one now.
+    app.arch.outdated = true;
+    assert_eq!(press(&mut app, KeyCode::Char('w')), []);
+    assert!(app.arch.confirm_export);
+    press(&mut app, KeyCode::Char('n'));
+    app.arch.outdated = false;
+    app.guardrails.model = Some((Arc::new(model.clone()), Source::Committed));
+    assert_eq!(press(&mut app, KeyCode::Char('w')), []);
+    assert!(app.arch.confirm_export);
+    press(&mut app, KeyCode::Char('n'));
     // A model file that stopped parsing is still asked about.
     app.update(Msg::ArchLoaded(Err("invalid .vert/arch.toml".to_owned())));
     assert_eq!(press(&mut app, KeyCode::Char('w')), []);
@@ -830,4 +842,17 @@ fn code_changed_on_another_tab_is_read_when_the_tab_opens() {
     app.update(Msg::ArchLoaded(Ok(a)));
     press(&mut app, KeyCode::Char('1'));
     assert_eq!(press(&mut app, KeyCode::Char('5')), [], "nothing changed");
+}
+
+#[test]
+fn leaving_search_for_the_arch_tab_catches_up() {
+    let mut app = app(false);
+    press(&mut app, KeyCode::Char('5'));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    press(&mut app, KeyCode::Char('/'));
+    assert_eq!(app.tab, Tab::Search);
+    app.update(Msg::Changed([Change::Workdir].into()));
+    assert!(press(&mut app, KeyCode::Esc).contains(&Effect::LoadArch));
+    assert_eq!(app.tab, Tab::Arch);
 }

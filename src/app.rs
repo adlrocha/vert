@@ -1759,8 +1759,8 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                self.tab = self.previous_tab;
-                Vec::new()
+                // Entered like any other way, so it catches up.
+                self.switch_tab(self.previous_tab)
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.search.mode = match self.search.mode {

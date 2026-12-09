@@ -401,7 +401,8 @@ impl App {
     }
 
     /// Grounds every explanation of the diff `key` (open, parked or kept)
-    /// in its check against the current model, and badges its change.
+    /// in its check against the current model. Its row's badge is left to the
+    /// badge pass, which knows what the row points at now.
     pub(super) fn ground_explanations(&mut self, key: u64) {
         let guard = self.guardrails.current(key).flatten().cloned();
         let mut views = self
@@ -414,20 +415,13 @@ impl App {
             .chain(self.explain.parked.as_deref_mut().filter(|x| x.key == key))
             .peekable();
         let files = views.peek().map(|x| x.files.clone());
-        let mut ids = Vec::new();
         for x in views {
-            ids.push(x.entry.id.clone());
             if let super::explain::Status::Ready(e, _) = &mut x.status {
                 e.ground(guard.clone(), &x.files);
             }
         }
         if let (Some(files), Some(kept)) = (files, self.explain.answers.get_mut(&key)) {
-            kept.0.ground(guard.clone(), &files);
-        }
-        if let Some(g) = &guard {
-            for id in ids {
-                self.guardrails.badges.insert(id, g.badge());
-            }
+            kept.0.ground(guard, &files);
         }
     }
 
@@ -948,13 +942,20 @@ impl App {
     }
 
     /// `w`: writes the model to `.vert/arch.toml`, after a `y` when that
-    /// would replace the committed one, or when the last read failed (a
-    /// `.vert/arch.toml` that doesn't parse is still the user's file).
+    /// would replace the committed one, or might: the last read failed (a
+    /// `.vert/arch.toml` that doesn't parse is still the user's file), or
+    /// what is on screen is older than a read under way or still to come.
     fn export_arch(&mut self) -> Vec<Effect> {
         let Some(a) = &self.arch.analysis else {
             return Vec::new();
         };
-        if a.source == Source::Committed || self.arch.load_error.is_some() {
+        let committed = matches!(self.guardrails.model, Some((_, Source::Committed)));
+        if a.source == Source::Committed
+            || committed
+            || self.arch.load_error.is_some()
+            || self.arch.loading()
+            || self.arch.outdated
+        {
             self.arch.confirm_export = true;
             return Vec::new();
         }

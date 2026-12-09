@@ -10,6 +10,17 @@ use crate::explain::question::Question;
 use crate::explain::{Change, Diagram, Ref, tree};
 use crate::theme;
 
+/// Where a pane `h` rows high with `rows` rows scrolls to from `scroll`, so
+/// the row `cursor`, if any, shows and no space is left below the last row.
+pub(super) fn scrolled(scroll: usize, h: usize, rows: usize, cursor: Option<usize>) -> usize {
+    let scroll = match cursor {
+        Some(row) if row < scroll => row,
+        Some(row) if h > 0 && row >= scroll + h => row + 1 - h,
+        _ => scroll,
+    };
+    scroll.min(rows.saturating_sub(h.max(1)))
+}
+
 /// Accumulates the right pane's lines. Every line starts with a one-column
 /// selection marker.
 pub(super) struct Detail {
@@ -271,5 +282,22 @@ pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram) {
         if selected {
             out.mark_last();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrolled;
+
+    #[test]
+    fn a_pane_scrolls_to_its_cursor_and_no_further_than_its_end() {
+        assert_eq!(scrolled(5, 10, 100, None), 5);
+        assert_eq!(scrolled(5, 10, 100, Some(2)), 2, "up to it");
+        assert_eq!(scrolled(5, 10, 100, Some(30)), 21, "down to it");
+        assert_eq!(scrolled(99, 10, 12, None), 2, "never past the end");
+        // Panes too short for more than a row, or any.
+        assert_eq!(scrolled(0, 1, 100, Some(7)), 7);
+        assert_eq!(scrolled(3, 0, 100, Some(7)), 3);
+        assert_eq!(scrolled(3, 1, 0, None), 0);
     }
 }

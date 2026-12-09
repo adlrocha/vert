@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::pane::{Detail, diagram_rows, legend};
+use super::pane::{Detail, diagram_rows, legend, scrolled};
 use super::{Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, wrap};
 use crate::app::{
     ConcernFix, ExplainView, Item, Pane, Status, concern_key, invariant_key, items, violation_key,
@@ -93,16 +93,7 @@ pub fn draw(
                     out.text(&waiting, theme::muted());
                     out.blank();
                     out.heading("Shape and guardrails, checked by vert");
-                    guard_facts(
-                        &mut out,
-                        g,
-                        false,
-                        ConcernMarks {
-                            marked: &v.marked,
-                            fixes,
-                            now,
-                        },
-                    );
+                    guard_facts(&mut out, g, None);
                     frame.render_widget(Paragraph::new(out.lines), inner);
                 }
                 None => empty_state(frame, inner, &asking, &waiting),
@@ -341,14 +332,8 @@ fn draw_ready(
     let h = usize::from(inner.height);
     v.height = h;
     v.rows = lines.len();
-    if let Some(&row) = selected.and_then(|t| target_rows.get(t)) {
-        if row < v.scroll {
-            v.scroll = row;
-        } else if h > 0 && row >= v.scroll + h {
-            v.scroll = row + 1 - h;
-        }
-    }
-    v.scroll = v.scroll.min(lines.len().saturating_sub(h.max(1)));
+    let cursor = selected.and_then(|t| target_rows.get(t).copied());
+    v.scroll = scrolled(v.scroll, h, lines.len(), cursor);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(v.scroll).take(h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
@@ -536,7 +521,7 @@ fn overview(out: &mut Detail, e: &Explanation) {
 /// marked like concerns.
 fn guardrails(out: &mut Detail, e: &Explanation, marks: ConcernMarks<'_>) {
     match &e.guard {
-        Some(g) => guard_facts(out, g, true, marks),
+        Some(g) => guard_facts(out, g, Some(marks)),
         None => out.text(
             "vert didn't check this change: there is no architecture model (write .vert/arch.toml, or open the Arch tab, 5), or the change has no local checkout, as for a pull request.",
             theme::muted(),
@@ -594,9 +579,9 @@ fn mark_line(
     }
 }
 
-/// What vert's own check of a change found: violations (markable stops
-/// when `markable`), new dependencies, drift and public API changes.
-fn guard_facts(out: &mut Detail, g: &Guard, markable: bool, marks: ConcernMarks<'_>) {
+/// What vert's own check of a change found: violations (stops that
+/// can be marked, given `marks`), new dependencies, drift and public API changes.
+fn guard_facts(out: &mut Detail, g: &Guard, marks: Option<ConcernMarks<'_>>) {
     let r = &g.report;
     let red = Style::default().fg(theme::REMOVED);
     if r.violations.is_empty() {
@@ -608,7 +593,7 @@ fn guard_facts(out: &mut Detail, g: &Guard, markable: bool, marks: ConcernMarks<
                 "{}:{} {}: {} imports {}",
                 v.path, v.line, v.rule, v.from, v.import
             );
-            if markable {
+            if let Some(marks) = marks {
                 mark_line(out, &violation_key(v), "⊘ ", red, &text, marks);
             } else {
                 out.prefixed("⊘ ", red, &text);

@@ -441,7 +441,9 @@ fn ground(
     use crate::arch::guard;
     let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
     let root = git::workdir(&repo).ok()?;
-    let Ok(Some((model, _))) = crate::arch::load(&root, repo.commondir(), &ctx.arch) else {
+    // vert's own model, as the badges and guardrails use: a linked worktree
+    // may have another one checked out.
+    let Ok(Some((model, _))) = load_model(ctx) else {
         return guard::notes(&root, notes_budget).map(|(name, text)| Grounding {
             context: format!(
                 "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
@@ -1539,6 +1541,28 @@ mod tests {
             panic!("a model")
         };
         std::sync::Arc::from(model)
+    }
+
+    #[test]
+    fn a_linked_worktree_s_change_is_explained_with_vert_s_own_model() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // Its checkout has another rule than the one vert runs in.
+        let model = linked.join(crate::arch::MODEL_PATH);
+        let text = std::fs::read_to_string(&model).expect("read");
+        std::fs::write(&model, text.replace("\"pure\"", "\"theirs\"")).expect("write");
+        std::fs::write(linked.join("src/app.rs"), "use std::fs;\npub struct App;\n")
+            .expect("write");
+        let mut wt = Entry::blank(Target::WorkingTree);
+        wt.root = Some(linked.clone());
+        let repo = git::open(&linked).expect("open");
+        let files = git::diff::load(&repo, wt.target).expect("diff");
+        let grounding = ground(&ctx(&t), &wt, &files, 8 * 1024).expect("grounded");
+        let context = &grounding.context;
+        assert!(context.contains("pure"), "{context}");
+        assert!(!context.contains("theirs"), "{context}");
     }
 
     #[test]
