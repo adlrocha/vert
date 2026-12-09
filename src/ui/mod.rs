@@ -52,7 +52,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             draw_crumbs(frame, tabs, &[app.tab.title(), &v.entry.short, "Explain"]);
             let asking = app.explain.question_asked(v.key);
             let fixes = app.explain.concern_fixes(v.key);
-            let guard = app.guardrails.guards.get(&v.key).and_then(|g| g.as_deref());
+            let guard = app.guardrails.current(v.key).flatten();
             explain::draw(frame, body, v, (asking, fixes, guard), app.now, app.tick);
             explain::EXPLAIN_HINTS
         }
@@ -2667,6 +2667,25 @@ summary = "Only 16 colours"
         ] {
             assert!(s.contains(needle), "missing {needle}:\n{s}");
         }
+        // A component with many files draws the ones on screen, and the
+        // one the cursor reaches.
+        let name = app
+            .arch
+            .component_files
+            .keys()
+            .next()
+            .cloned()
+            .expect("one");
+        let many: Vec<String> = (0..2000).map(|i| format!("src/many/f{i:04}.rs")).collect();
+        app.arch.component_files.insert(name, many);
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("Files 2000"), "{s}");
+        assert!(!s.contains("f1999.rs"), "{s}");
+        let last = app.arch.stops().len() - 1;
+        app.arch.target = last;
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("src/many/f1999.rs:1"), "{s}");
+        assert!(s.contains("src/many/f1990.rs:1"), "rows above it too: {s}");
         select_arch(&mut app, crate::app::ArchItem::Drift);
         let s = screen(&mut app, 160, 30);
         assert!(
@@ -2738,9 +2757,10 @@ summary = "Only 16 colours"
             ..crate::arch::guard::Guard::default()
         };
         // While the agent works, vert's own check shows at once.
-        app.guardrails
-            .guards
-            .insert(key, Some(Box::new(guard.clone())));
+        app.guardrails.guards.insert(
+            key,
+            (app.guardrails.generation, Some(Box::new(guard.clone()))),
+        );
         let s = screen(&mut app, 140, 30);
         assert!(s.contains("Shape and guardrails, checked by vert"), "{s}");
         assert!(s.contains("src/main.rs:1 pure-app"), "{s}");

@@ -316,8 +316,7 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
             fresh,
         } => explain(ctx, key, &entry, &files, fresh),
         Effect::Ask(asked) => ask(ctx, &asked),
-        Effect::CheckChange { key, entry, files } => guard_message(ctx, key, &entry, &files),
-        Effect::CheckEntries(entries) => Msg::EntriesChecked(badges(ctx, &entries)),
+        check @ (Effect::CheckChange { .. } | Effect::CheckEntries { .. }) => checked(ctx, check)?,
         Effect::LoadArch => Msg::ArchLoaded(analyze(ctx).map(Box::new)),
         Effect::LoadModel => Msg::ModelLoaded(load_model(ctx)),
         Effect::BootstrapArch => Msg::ArchBootstrapped(bootstrap(ctx).map(Box::new)),
@@ -447,19 +446,14 @@ fn ground(
             context: format!(
                 "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
             ),
-            guard: None,
         });
     };
     let mut context = guard::slice(&model, &guard::touched(&model, files));
-    let checked = check_change(&repo, &root, entry, files, &model);
-    if let Some(found) = &checked {
+    if let Some(found) = check_change(&repo, &root, entry, files, &model) {
         context.push_str("\nWhat vert found in the change:\n");
-        context.push_str(&guard::facts(found));
+        context.push_str(&guard::facts(&found));
     }
-    Some(Grounding {
-        context,
-        guard: checked,
-    })
+    Some(Grounding { context })
 }
 
 /// Checks `entry`'s change against `model`, reading its sides from `repo`
@@ -479,31 +473,57 @@ fn check_change(
     crate::arch::guard::check(model, root, files, &versions).ok()
 }
 
-/// The architecture check of `entry`'s change, whose diff is `files`, for
-/// the explain view to show while the agent works.
-fn guard_message(ctx: &Context, key: u64, entry: &Entry, files: &[git::diff::FileDiff]) -> Msg {
-    let guard = git::open(ctx.dir(entry.root.as_deref()))
-        .ok()
-        .and_then(|repo| {
-            let root = git::workdir(&repo).ok()?;
-            let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
-            check_change(&repo, &root, entry, files, &model)
-        });
-    Msg::ChangeChecked {
-        key,
-        guard: guard.map(Box::new),
+/// The answer to a [`Effect::CheckChange`] or [`Effect::CheckEntries`].
+fn checked(ctx: &Context, effect: Effect) -> Option<Msg> {
+    match effect {
+        Effect::CheckChange {
+            key,
+            entry,
+            files,
+            model,
+            generation,
+        } => Some(Msg::ChangeChecked {
+            key,
+            generation,
+            guard: check_with(ctx, &entry, &files, &model).map(Box::new),
+        }),
+        Effect::CheckEntries {
+            entries,
+            model,
+            generation,
+        } => Some(Msg::EntriesChecked {
+            generation,
+            badges: badges(ctx, &entries, &model),
+        }),
+        _ => None,
     }
 }
 
-/// Badges for `entries`: each change's diff checked against the model.
+/// The check of `entry`'s change, whose diff is `files`, against `model`;
+/// `None` when its checkout can't be read.
+fn check_with(
+    ctx: &Context,
+    entry: &Entry,
+    files: &[git::diff::FileDiff],
+    model: &crate::arch::model::ArchModel,
+) -> Option<crate::arch::guard::Guard> {
+    let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
+    let root = git::workdir(&repo).ok()?;
+    check_change(&repo, &root, entry, files, model)
+}
+
+/// Badges for `entries`: each change's diff checked against `model`.
 /// Pull requests, and changes whose diff can't be read, get none.
-fn badges(ctx: &Context, entries: &[Entry]) -> Vec<crate::app::EntryBadge> {
+fn badges(
+    ctx: &Context,
+    entries: &[Entry],
+    model: &crate::arch::model::ArchModel,
+) -> Vec<crate::app::EntryBadge> {
     let badge = |e: &Entry| {
         let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
         let root = git::workdir(&repo).ok()?;
-        let (model, _) = crate::arch::load(&root, repo.commondir(), &ctx.arch).ok()??;
         let files = git::diff::load(&repo, e.target).ok()?;
-        Some(check_change(&repo, &root, e, &files, &model)?.badge())
+        Some(check_change(&repo, &root, e, &files, model)?.badge())
     };
     entries
         .iter()
@@ -1436,14 +1456,18 @@ mod tests {
             .expect("worktree")
             .expect("dirty");
         let files = git::diff::load(&t.repo, wt.target).expect("diff");
+        let model = model_of(&c);
         let Some(Msg::ChangeChecked {
             key: 3,
+            generation: 5,
             guard: Some(g),
         }) = run(
             Effect::CheckChange {
                 key: 3,
                 entry: Box::new(wt.clone()),
                 files: files.clone(),
+                model: std::sync::Arc::clone(&model),
+                generation: 5,
             },
             &c,
         )
@@ -1452,7 +1476,17 @@ mod tests {
         };
         assert_eq!(g.report.violations.len(), 1);
         assert_eq!(g.report.violations[0].rule, "pure");
-        let Some(Msg::EntriesChecked(badges)) = run(Effect::CheckEntries(vec![wt.clone()]), &c)
+        let Some(Msg::EntriesChecked {
+            generation: 5,
+            badges,
+        }) = run(
+            Effect::CheckEntries {
+                entries: vec![wt.clone()],
+                model: std::sync::Arc::clone(&model),
+                generation: 5,
+            },
+            &c,
+        )
         else {
             panic!("badges")
         };
@@ -1472,7 +1506,6 @@ mod tests {
             "{}",
             grounding.context
         );
-        assert!(grounding.guard.is_some());
         let Some(Msg::ArchLoaded(Ok(a))) = run(Effect::LoadArch, &c) else {
             panic!("loaded")
         };
@@ -1486,6 +1519,8 @@ mod tests {
                 key: 4,
                 entry: Box::new(pr.clone()),
                 files,
+                model,
+                generation: 5,
             },
             &c,
         ) else {
@@ -1495,7 +1530,15 @@ mod tests {
     }
 
     fn badges_of(c: &Context, e: &Entry) -> Vec<crate::app::EntryBadge> {
-        badges(c, std::slice::from_ref(e))
+        badges(c, std::slice::from_ref(e), &model_of(c))
+    }
+
+    /// The model `c`'s repository has.
+    fn model_of(c: &Context) -> std::sync::Arc<crate::arch::model::ArchModel> {
+        let Ok(Some((model, _))) = load_model(c) else {
+            panic!("a model")
+        };
+        std::sync::Arc::from(model)
     }
 
     #[test]
@@ -1513,17 +1556,6 @@ mod tests {
         t.write("AGENTS.md", "Never touch the build.\n");
         let g = ground(&c, &wt, &files, 8 * 1024).expect("notes");
         assert!(g.context.contains("AGENTS.md") && g.context.contains("Never touch the build"));
-        assert!(g.guard.is_none());
-        let Some(Msg::ChangeChecked { guard: None, .. }) = run(
-            Effect::CheckChange {
-                key: 1,
-                entry: Box::new(wt),
-                files,
-            },
-            &c,
-        ) else {
-            panic!("nothing to check against")
-        };
     }
 
     #[test]

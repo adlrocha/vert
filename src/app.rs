@@ -755,11 +755,18 @@ pub enum Msg {
     ChangeChecked {
         /// The diff (see [`crate::explain::diff_key`]).
         key: u64,
-        /// The check, or `None` without a model or a readable checkout.
+        /// The generation of the model it was checked against.
+        generation: u64,
+        /// The check, or `None` without a readable checkout.
         guard: Option<Box<crate::arch::guard::Guard>>,
     },
-    /// Changes were checked for their architecture badges, by entry id.
-    EntriesChecked(Vec<EntryBadge>),
+    /// Changes were checked for their architecture badges.
+    EntriesChecked {
+        /// The generation of the model they were checked against.
+        generation: u64,
+        /// Their badges, by entry id.
+        badges: Vec<EntryBadge>,
+    },
 }
 
 /// Side effects requested by [`App::update`].
@@ -884,9 +891,20 @@ pub enum Effect {
         entry: Box<Entry>,
         /// Its diff.
         files: Vec<FileDiff>,
+        /// The model to check it against.
+        model: std::sync::Arc<crate::arch::model::ArchModel>,
+        /// That model's generation (see [`GuardState::generation`]).
+        generation: u64,
     },
     /// Work out the architecture badges of these changes.
-    CheckEntries(Vec<Entry>),
+    CheckEntries {
+        /// The changes.
+        entries: Vec<Entry>,
+        /// The model to check them against.
+        model: std::sync::Arc<crate::arch::model::ArchModel>,
+        /// That model's generation (see [`GuardState::generation`]).
+        generation: u64,
+    },
 }
 
 /// What the once-a-day update check found out about vert itself.
@@ -1137,8 +1155,14 @@ impl App {
             Msg::ArchBootstrapped(result) => self.on_arch_described(result),
             Msg::ArchExported(result) => self.on_arch_exported(result),
             Msg::ArchAnswered { question, result } => self.on_arch_answered(question, result),
-            Msg::ChangeChecked { key, guard } => self.on_change_checked(key, guard),
-            Msg::EntriesChecked(badges) => self.on_entries_checked(badges),
+            Msg::ChangeChecked {
+                key,
+                generation,
+                guard,
+            } => self.on_change_checked(key, generation, guard),
+            Msg::EntriesChecked { generation, badges } => {
+                self.on_entries_checked(generation, badges)
+            }
             Msg::Removed { removed, error } => {
                 let effects = self.request_branches();
                 self.notice =

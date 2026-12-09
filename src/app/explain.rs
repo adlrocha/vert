@@ -387,7 +387,7 @@ pub struct ExplainState {
     /// The last reload (`r`) started, numbering them.
     reloads: u64,
     /// The last explain view left, to come back to where it was.
-    parked: Option<Box<ExplainView>>,
+    pub(super) parked: Option<Box<ExplainView>>,
     /// Fixes asked for concerns, by [`diff_key`] and [`concern_key`].
     fixes: HashMap<u64, BTreeMap<String, ConcernFix>>,
 }
@@ -525,16 +525,13 @@ impl App {
         }
         let key = diff_key(&entry, &files);
         if let Some(view) = self.explain.parked.take_if(|v| v.key == key) {
-            // A kept answer has no check if the model came after it.
-            let unchecked = matches!(&view.status, Status::Ready(e, _) if e.guard.is_none());
             self.views.push(View::Explain(view));
-            return if unchecked {
-                self.request_change_check(key, &entry, &files, false)
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // The check it shows is the current model's, once there is one.
+            self.ground_explanations(key);
+            return self
+                .request_change_check(key, &entry, &files, false)
+                .into_iter()
+                .collect();
         }
         let (status, agent) = match self.explain.answers.get(&key) {
             Some((e, cached, by)) => (
@@ -545,12 +542,10 @@ impl App {
         };
         let effects = match &status {
             Status::Asking(_) => self.ask(key, &entry, &files, false),
-            // A kept answer has no check if the model came after it.
-            Status::Ready(e, _) if e.guard.is_none() => self
+            Status::Ready(..) | Status::Failed(_) => self
                 .request_change_check(key, &entry, &files, false)
                 .into_iter()
                 .collect(),
-            Status::Ready(..) | Status::Failed(_) => Vec::new(),
         };
         self.views.push(View::Explain(Box::new(ExplainView {
             key,
@@ -568,6 +563,7 @@ impl App {
             marked: BTreeSet::new(),
             reload: None,
         })));
+        self.ground_explanations(key);
         effects
     }
 
@@ -630,6 +626,9 @@ impl App {
             view.scroll = 0;
             shown = true;
         }
+        // The answer is grounded in the current model's check of the
+        // diff, not in whatever held when it was asked for.
+        self.ground_explanations(key);
         // One for a diff since explained again is superseded: kept, unsaid.
         if !shown && !self.explain.moved.contains_key(&key) {
             self.notice = Some(match result {
@@ -1419,43 +1418,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_answer_kept_from_before_the_model_is_checked_when_opened_again() {
-        let (mut a, key) = explained();
-        assert!(view(&a).explanation().is_some_and(|e| e.guard.is_none()));
-        press(&mut a, KeyCode::Esc);
-        a.update(Msg::ArchLoaded(Ok(Box::new(crate::arch::Analysis {
-            model: crate::arch::model::ArchModel::default(),
-            source: crate::arch::Source::Committed,
-            report: crate::arch::check::CheckReport::default(),
-            files: Vec::new(),
-        }))));
-        let effects = press(&mut a, KeyCode::Char('x'));
-        assert!(
-            matches!(effects.as_slice(), [Effect::CheckChange { key: k, .. }] if *k == key),
-            "{effects:?}"
-        );
-        a.update(Msg::ChangeChecked {
-            key,
-            guard: Some(Box::default()),
-        });
-        assert!(view(&a).explanation().is_some_and(|e| e.guard.is_some()));
-        // The model changes: the newer check replaces the one shown.
-        let effects = a.update(Msg::ArchBootstrapped(Ok(Box::new(crate::arch::Analysis {
-            model: crate::arch::model::ArchModel {
-                ignore_paths: vec!["gen/**".to_owned()],
-                ..crate::arch::model::ArchModel::default()
-            },
-            source: crate::arch::Source::Cached,
-            report: crate::arch::check::CheckReport::default(),
-            files: Vec::new(),
-        }))));
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
-            "a description that lands checks the open explanation: {effects:?}"
-        );
+    /// The model `ignore`ing those paths, as the model read last.
+    fn model_loaded(a: &mut App, ignore: &[&str]) -> Vec<Effect> {
+        let model = crate::arch::model::ArchModel {
+            ignore_paths: ignore.iter().map(|p| (*p).to_owned()).collect(),
+            ..crate::arch::model::ArchModel::default()
+        };
+        a.request_model();
+        a.update(Msg::ModelLoaded(Ok(Some((
+            Box::new(model),
+            crate::arch::Source::Committed,
+        )))))
+    }
+
+    /// The check of `key` against the current model came, with `edges`
+    /// new dependencies.
+    fn checked(a: &mut App, key: u64, edges: usize) {
         let edge = crate::arch::check::EdgeFact {
             from: "a".to_owned(),
             to: "b".to_owned(),
@@ -1465,16 +1443,103 @@ mod tests {
         };
         a.update(Msg::ChangeChecked {
             key,
+            generation: a.guardrails.generation,
             guard: Some(Box::new(crate::arch::guard::Guard {
-                new_edges: vec![edge],
+                new_edges: vec![edge; edges],
                 ..crate::arch::guard::Guard::default()
             })),
         });
+    }
+
+    fn shown_edges(a: &App) -> Option<usize> {
+        view(a)
+            .explanation()
+            .and_then(|e| e.guard.as_ref())
+            .map(|g| g.new_edges.len())
+    }
+
+    #[test]
+    fn an_answer_from_before_the_model_is_checked_when_it_comes() {
+        let (mut a, key) = explained();
+        assert_eq!(shown_edges(&a), None);
+        press(&mut a, KeyCode::Esc);
+        // Parked, it is checked as soon as the model comes; opening it
+        // again asks nothing more.
+        let effects = model_loaded(&mut a, &[]);
         assert!(
-            view(&a)
-                .explanation()
-                .and_then(|e| e.guard.as_ref())
-                .is_some_and(|g| g.new_edges.len() == 1)
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        assert_eq!(press(&mut a, KeyCode::Char('x')), []);
+        checked(&mut a, key, 0);
+        assert_eq!(shown_edges(&a), Some(0));
+        // A description that lands has the model read again; a new model
+        // has the open explanation checked against it.
+        let effects = a.update(Msg::ArchBootstrapped(Ok(Box::new(crate::arch::Analysis {
+            model: crate::arch::model::ArchModel::default(),
+            source: crate::arch::Source::Cached,
+            report: crate::arch::check::CheckReport::default(),
+            files: Vec::new(),
+        }))));
+        assert!(effects.contains(&Effect::LoadModel), "{effects:?}");
+        let effects = model_loaded(&mut a, &["gen/**"]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
+        );
+        assert_eq!(shown_edges(&a), None, "the old model's check is gone");
+        checked(&mut a, key, 1);
+        assert_eq!(shown_edges(&a), Some(1));
+    }
+
+    #[test]
+    fn a_kept_answer_is_checked_again_after_the_model_changes() {
+        let (mut a, key) = explained();
+        model_loaded(&mut a, &[]);
+        checked(&mut a, key, 1);
+        // Left, and forgotten as a view: only the kept answer remains.
+        press(&mut a, KeyCode::Esc);
+        a.explain.parked = None;
+        model_loaded(&mut a, &["gen/**"]);
+        let effects = press(&mut a, KeyCode::Char('x'));
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckChange { key: k, .. }] if *k == key),
+            "{effects:?}"
+        );
+        assert_eq!(shown_edges(&a), None, "no rule of the old model is shown");
+    }
+
+    #[test]
+    fn an_answer_arriving_after_the_check_shows_it() {
+        let mut a = app();
+        a.set_explainer(&Ok(pi_for_tests()));
+        let key = asked(&press(&mut a, KeyCode::Char('x')), false);
+        // The model and the check come while the agent works.
+        model_loaded(&mut a, &[]);
+        checked(&mut a, key, 2);
+        a.update(Msg::Explained {
+            key,
+            result: Ok(answer(false)),
+        });
+        assert_eq!(shown_edges(&a), Some(2));
+    }
+
+    #[test]
+    fn an_explanation_under_its_diff_is_checked_when_the_model_comes() {
+        let (mut a, key) = explained();
+        // Another view is on top of the explanation.
+        a.views.swap(0, 1);
+        assert!(matches!(a.views.last(), Some(View::Detail(_))));
+        let effects = model_loaded(&mut a, &[]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "{effects:?}"
         );
     }
 

@@ -17,6 +17,9 @@ pub(super) struct Detail {
     pub(super) targets: Vec<usize>,
     selected: Option<usize>,
     width: usize,
+    /// The rows on screen; a place outside them is left blank, so a long
+    /// list costs only what shows. `None` draws every row.
+    window: Option<std::ops::Range<usize>>,
 }
 
 impl Detail {
@@ -28,7 +31,15 @@ impl Detail {
             targets: Vec::new(),
             selected,
             width: pane_width.saturating_sub(2).max(8),
+            window: None,
         }
+    }
+
+    /// Only the rows in `window` (and the selected place) are drawn in
+    /// full by [`Detail::place`].
+    pub(super) fn within(mut self, window: std::ops::Range<usize>) -> Self {
+        self.window = Some(window);
+        self
     }
 
     pub(super) fn push(&mut self, spans: Vec<Span<'static>>) {
@@ -132,6 +143,11 @@ impl Detail {
     /// what is there.
     pub(super) fn place(&mut self, path: &str, line: usize, label: &str, style: Style) {
         let selected = self.target();
+        let row = self.lines.len();
+        if !selected && self.window.as_ref().is_some_and(|w| !w.contains(&row)) {
+            self.lines.push(Line::default());
+            return;
+        }
         let at = format!("{path}:{line}");
         let at_w = width(&at);
         let label = truncate(label, self.width.saturating_sub(at_w + 4));

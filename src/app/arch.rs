@@ -1,16 +1,18 @@
 //! The Arch tab (`5`): the repository's architecture as a live map, and the
 //! architecture badges of the feed and branch rows.
 //!
-//! On start vert reads the repository against its model in the background
-//! (`.vert/arch.toml`, else the one it cached, else components inferred
-//! from the files). Opening the tab without a model asks the agent once,
+//! On start vert reads only the model in the background (`.vert/arch.toml`,
+//! else the one it cached), and [`GuardState`] checks changes against it.
+//! Opening the tab reads the whole repository against it, or against the
+//! components the files suggest when there is none; without a model it asks the agent once,
 //! read-only, to describe the architecture; its model is cached, so that
 //! happens once per repository (`g` asks again). `r` reads the code again,
 //! `w` writes the model to `.vert/arch.toml` (never committing it), `a`
 //! asks the agent about the architecture, `⏎` opens the file under the
 //! cursor and `f` fixes the boundary violation under it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -66,7 +68,9 @@ pub struct ArchStop {
     pub violation: Option<Violation>,
 }
 
-/// The Arch tab and the architecture badges.
+/// The Arch tab: the repository read against its model, and what is on
+/// screen. The model changes are checked against, and the badges, are
+/// [`GuardState`]'s.
 #[derive(Debug, Default)]
 pub struct ArchState {
     /// The repository read against its model, once loaded.
@@ -133,10 +137,27 @@ pub struct EntryBadge {
 /// The live guardrails outside the Arch tab: the model changes are
 /// checked against, the badges of Feed and Branches rows, and the checks
 /// of the diffs explanations are about.
+///
+/// Every check is asked for with the model it runs against and that
+/// model's generation, [`GuardState::generation`], and its answer is kept
+/// only while that generation is current; so nothing worked out against an
+/// older model is ever shown. The check of a diff is kept here alone, and
+/// explanations are grounded from it.
 #[derive(Debug, Default)]
 pub struct GuardState {
     /// The model and where it came from, once read; `None` without one.
-    pub model: Option<(Box<ArchModel>, Source)>,
+    pub model: Option<(Arc<ArchModel>, Source)>,
+    /// Bumped each time the model changes.
+    pub generation: u64,
+    /// Numbers model reads in the order they were asked for.
+    reads: u64,
+    /// The read of the model taken last; an older read landing later is
+    /// not taken.
+    taken: u64,
+    /// The read of the model under way, by [`Effect::LoadModel`].
+    model_read: u64,
+    /// The read under way of the whole repository, by [`Effect::LoadArch`].
+    arch_read: u64,
     pub(super) model_load: Loader,
     /// Badges of changes, by [`Entry::id`].
     pub badges: HashMap<String, Badge>,
@@ -144,17 +165,13 @@ pub struct GuardState {
     /// (a branch with new commits) is checked again.
     pub(super) checked: HashMap<String, Target>,
     badge_load: Loader,
-    /// Whether the badge pass under way was asked for against a model that
-    /// has changed since, so its answer is dropped.
-    stale_badges: bool,
-    /// Changes whose check was asked for against the current model; a
-    /// check that lands for any other is from an older model and dropped.
-    pub(super) pending_checks: std::collections::HashSet<u64>,
+    /// Checks of diffs under way, as (diff, generation).
+    pub(super) checking: HashSet<(u64, u64)>,
     /// Most changes checked for badges in one pass.
     pub max_checks: usize,
-    /// Architecture checks of diffs, by [`crate::explain::diff_key`], for
-    /// the explain view to show while the agent works.
-    pub guards: HashMap<u64, Option<Box<Guard>>>,
+    /// Architecture checks of diffs, by [`crate::explain::diff_key`], with
+    /// the generation they were worked out for.
+    pub guards: HashMap<u64, (u64, Option<Box<Guard>>)>,
 }
 
 impl GuardState {
@@ -174,19 +191,39 @@ impl GuardState {
         self.model.is_some()
     }
 
-    /// Takes `model` as the one changes are checked against. When it
-    /// differs from the last, everything worked out against that one is
-    /// dropped (and a badge pass under way answers for it).
-    fn adopt(&mut self, model: Option<(Box<ArchModel>, Source)>) {
+    /// The check of the diff `key` against the current model: `None` until
+    /// it has been worked out, `Some(None)` when it couldn't be.
+    #[must_use]
+    pub fn current(&self, key: u64) -> Option<Option<&Guard>> {
+        self.guards
+            .get(&key)
+            .filter(|(generation, _)| *generation == self.generation)
+            .map(|(_, g)| g.as_deref())
+    }
+
+    /// The number of a new read of the model.
+    fn next_read(&mut self) -> u64 {
+        self.reads += 1;
+        self.reads
+    }
+
+    /// Takes `model`, from read `read`, as the one changes are checked
+    /// against, unless a later read was taken already. Whether the model
+    /// changed: then everything worked out against the old one is dropped.
+    fn adopt(&mut self, read: u64, model: Option<(Arc<ArchModel>, Source)>) -> bool {
+        if read < self.taken {
+            return false;
+        }
+        self.taken = read;
         if self.model == model {
-            return;
+            return false;
         }
         self.model = model;
+        self.generation += 1;
         self.badges.clear();
         self.checked.clear();
         self.guards.clear();
-        self.pending_checks.clear();
-        self.stale_badges = self.badge_load.in_flight;
+        true
     }
 }
 
@@ -312,20 +349,29 @@ impl App {
         effects
     }
 
-    /// The check of the change an open explanation is about, when it has
-    /// none yet and the model has come: an explanation opened before the
-    /// model was read gets its guardrails too.
-    fn check_open_explanation(&mut self) -> Option<Effect> {
-        let Some(super::View::Explain(v)) = self.views.last() else {
-            return None;
-        };
-        let (key, entry, files) = (v.key, v.entry.clone(), v.files.clone());
-        self.request_change_check(key, &entry, &files, false)
+    /// Asks for the check of every explanation's diff, open or parked,
+    /// that has none against the current model.
+    fn check_explanations(&mut self) -> Vec<Effect> {
+        let wanted: Vec<(u64, Entry, Vec<crate::git::diff::FileDiff>)> = self
+            .views
+            .iter()
+            .filter_map(|v| match v {
+                super::View::Explain(x) => Some(&**x),
+                _ => None,
+            })
+            .chain(self.explain.parked.as_deref())
+            .map(|x| (x.key, x.entry.clone(), x.files.clone()))
+            .collect();
+        wanted
+            .into_iter()
+            .filter_map(|(key, entry, files)| self.request_change_check(key, &entry, &files, false))
+            .collect()
     }
 
     /// The architecture check of the change `key` (`entry`, whose diff is
-    /// `files`), when there is a model and it has none yet, or `fresh`
-    /// asks for it again: the one place such a check is requested.
+    /// `files`), when there is a model and the diff has no check against
+    /// it, or `fresh` asks for it again: the one place such a check is
+    /// requested.
     pub(super) fn request_change_check(
         &mut self,
         key: u64,
@@ -333,18 +379,79 @@ impl App {
         files: &[crate::git::diff::FileDiff],
         fresh: bool,
     ) -> Option<Effect> {
-        if !self.guardrails.modelled()
-            || self.guardrails.pending_checks.contains(&key)
-            || (!fresh && self.guardrails.guards.contains_key(&key))
-        {
+        let g = &self.guardrails;
+        let model = g.model.as_ref().map(|(m, _)| Arc::clone(m))?;
+        let generation = g.generation;
+        if g.checking.contains(&(key, generation)) || (!fresh && g.current(key).is_some()) {
             return None;
         }
-        self.guardrails.pending_checks.insert(key);
+        self.guardrails.checking.insert((key, generation));
         Some(Effect::CheckChange {
             key,
             entry: Box::new(self.rooted(entry)),
             files: files.to_vec(),
+            model,
+            generation,
         })
+    }
+
+    /// Grounds every explanation of the diff `key` (open, parked or kept)
+    /// in its check against the current model, and badges its change.
+    pub(super) fn ground_explanations(&mut self, key: u64) {
+        let guard = self.guardrails.current(key).flatten().cloned();
+        let mut views = self
+            .views
+            .iter_mut()
+            .filter_map(|v| match v {
+                super::View::Explain(x) if x.key == key => Some(&mut **x),
+                _ => None,
+            })
+            .chain(self.explain.parked.as_deref_mut().filter(|x| x.key == key))
+            .peekable();
+        let files = views.peek().map(|x| x.files.clone());
+        let mut ids = Vec::new();
+        for x in views {
+            ids.push(x.entry.id.clone());
+            if let super::explain::Status::Ready(e, _) = &mut x.status {
+                e.ground(guard.clone(), &x.files);
+            }
+        }
+        if let (Some(files), Some(kept)) = (files, self.explain.answers.get_mut(&key)) {
+            kept.0.ground(guard.clone(), &files);
+        }
+        if let Some(g) = &guard {
+            for id in ids {
+                self.guardrails.badges.insert(id, g.badge());
+            }
+        }
+    }
+
+    /// Every explanation grounded in the current model's checks.
+    fn ground_all_explanations(&mut self) {
+        let keys: HashSet<u64> = self
+            .views
+            .iter()
+            .filter_map(|v| match v {
+                super::View::Explain(x) => Some(x.key),
+                _ => None,
+            })
+            .chain(self.explain.parked.as_ref().map(|x| x.key))
+            .collect();
+        for key in keys {
+            self.ground_explanations(key);
+        }
+    }
+
+    /// Takes the model of read `read` (see [`GuardState::adopt`]); when it
+    /// is a new one, the explanations and badges are checked against it.
+    fn adopt_model(&mut self, read: u64, model: Option<(Arc<ArchModel>, Source)>) -> Vec<Effect> {
+        if !self.guardrails.adopt(read, model) {
+            return Vec::new();
+        }
+        self.ground_all_explanations();
+        let mut effects = self.check_explanations();
+        effects.extend(self.request_badges(true));
+        effects
     }
 
     /// The lines of work (branches and worktrees) whose changes touch the
@@ -412,6 +519,7 @@ impl App {
     /// under way (then it reads again once done).
     pub(super) fn request_arch(&mut self) -> Vec<Effect> {
         if self.arch.load.request() {
+            self.guardrails.arch_read = self.guardrails.next_read();
             vec![Effect::LoadArch]
         } else {
             Vec::new()
@@ -421,6 +529,7 @@ impl App {
     /// Asks for the model alone: cheap, for the badges and checks.
     pub(super) fn request_model(&mut self) -> Vec<Effect> {
         if self.guardrails.model_load.request() {
+            self.guardrails.model_read = self.guardrails.next_read();
             vec![Effect::LoadModel]
         } else {
             Vec::new()
@@ -443,20 +552,20 @@ impl App {
         result: Result<Option<(Box<ArchModel>, Source)>, String>,
     ) -> Vec<Effect> {
         let follow_up = self.guardrails.model_load.finish();
-        let mut effects = Vec::new();
-        match result {
+        let mut effects = match result {
             Ok(model) => {
                 self.arch.load_error = None;
-                self.guardrails.adopt(model);
+                let model = model.map(|(m, s)| (Arc::from(m), s));
+                self.adopt_model(self.guardrails.model_read, model)
             }
             Err(e) => {
                 self.arch.load_error = Some(e.clone());
                 self.arch.error = Some(e);
+                Vec::new()
             }
-        }
-        effects.extend(self.check_open_explanation());
-        effects.extend(self.request_badges(true));
+        };
         if follow_up {
+            self.guardrails.model_read = self.guardrails.next_read();
             effects.push(Effect::LoadModel);
         }
         effects
@@ -525,21 +634,24 @@ impl App {
     /// The repository was read against its model.
     pub(super) fn on_arch_loaded(&mut self, result: Result<Box<Analysis>, String>) -> Vec<Effect> {
         let follow_up = self.arch.load.finish();
-        let mut effects = Vec::new();
-        match result {
+        let mut effects = match result {
             Ok(a) => {
                 self.arch.load_error = None;
+                // What the files alone suggest is no model to check against.
+                let model =
+                    (a.source != Source::Scan).then(|| (Arc::new(a.model.clone()), a.source));
                 self.set_analysis(a);
+                self.adopt_model(self.guardrails.arch_read, model)
             }
             Err(e) => {
                 self.arch.load_error = Some(e.clone());
                 self.arch.error = Some(e);
+                Vec::new()
             }
-        }
-        effects.extend(self.check_open_explanation());
-        effects.extend(self.request_badges(true));
+        };
         effects.extend(self.auto_describe());
         if follow_up {
+            self.guardrails.arch_read = self.guardrails.next_read();
             effects.push(Effect::LoadArch);
         }
         effects
@@ -558,9 +670,9 @@ impl App {
                     "The agent described the architecture; vert keeps it in its cache (w writes .vert/arch.toml)"
                         .to_owned(),
                 );
-                let mut effects: Vec<Effect> = self.check_open_explanation().into_iter().collect();
-                effects.extend(self.request_badges(true));
-                effects
+                // Checks run against the model as read now, which is the
+                // cached one unless `.vert/arch.toml` came meanwhile.
+                self.request_model()
             }
             Err(why) => {
                 self.notice = Some(format!(
@@ -575,9 +687,6 @@ impl App {
     fn set_analysis(&mut self, a: Box<Analysis>) {
         self.arch.component_files = files_by_component(&a);
         self.refresh_activity();
-        // What the files alone suggest is no model to check against.
-        self.guardrails
-            .adopt((a.source != Source::Scan).then(|| (Box::new(a.model.clone()), a.source)));
         self.arch.analysis = Some(a);
         self.arch.error = None;
         let len = self.arch.items().len();
@@ -587,7 +696,7 @@ impl App {
 
     /// Asks for the badges of the changes on show that have none for their
     /// current target: the uncommitted changes (again when `worktree`, as
-    /// they move), the branches, and the newest [`ArchState::max_checks`]
+    /// they move), the branches, and the newest [`GuardState::max_checks`]
     /// commits, at most that many in one pass; the next pass follows when
     /// one is done.
     pub(super) fn request_badges(&mut self, worktree: bool) -> Vec<Effect> {
@@ -616,22 +725,37 @@ impl App {
             .take(self.guardrails.max_checks)
             .map(Entry::without_files)
             .collect();
+        let Some((model, _)) = &self.guardrails.model else {
+            return Vec::new();
+        };
+        let model = Arc::clone(model);
         if entries.is_empty() || !self.guardrails.badge_load.request() {
             return Vec::new();
         }
         for e in &entries {
             self.guardrails.checked.insert(e.id.clone(), e.target);
         }
-        vec![Effect::CheckEntries(entries)]
+        vec![Effect::CheckEntries {
+            entries,
+            model,
+            generation: self.guardrails.generation,
+        }]
     }
 
     /// Badges came for some changes.
-    pub(super) fn on_entries_checked(&mut self, badges: Vec<EntryBadge>) -> Vec<Effect> {
+    pub(super) fn on_entries_checked(
+        &mut self,
+        generation: u64,
+        badges: Vec<EntryBadge>,
+    ) -> Vec<Effect> {
         self.guardrails.badge_load.finish();
-        if std::mem::take(&mut self.guardrails.stale_badges) {
-            self.guardrails.badge_load = Loader::default();
-            return self.request_badges(false);
-        }
+        // Answers about an older model are dropped; `checked` was cleared
+        // with it, so the next pass asks again.
+        let badges = if generation == self.guardrails.generation {
+            badges
+        } else {
+            Vec::new()
+        };
         for b in badges {
             // A change that moved since it was sent is checked again; this
             // answer is about what it was.
@@ -649,30 +773,20 @@ impl App {
         self.request_badges(false)
     }
 
-    /// The architecture check of the diff `key` came.
-    pub(super) fn on_change_checked(&mut self, key: u64, guard: Option<Box<Guard>>) -> Vec<Effect> {
-        if !self.guardrails.pending_checks.remove(&key) {
+    /// The architecture check of the diff `key`, against the model of
+    /// `generation`, came; it is dropped if the model has changed since.
+    pub(super) fn on_change_checked(
+        &mut self,
+        key: u64,
+        generation: u64,
+        guard: Option<Box<Guard>>,
+    ) -> Vec<Effect> {
+        self.guardrails.checking.remove(&(key, generation));
+        if generation != self.guardrails.generation {
             return Vec::new();
         }
-        if let Some(g) = &guard {
-            for v in &mut self.views {
-                let super::View::Explain(x) = v else {
-                    continue;
-                };
-                if x.key != key {
-                    continue;
-                }
-                self.guardrails.badges.insert(x.entry.id.clone(), g.badge());
-                // The newest check is the one shown, marked and fixed.
-                if let super::explain::Status::Ready(e, _) = &mut x.status {
-                    e.ground(Some((**g).clone()), &x.files);
-                    if let Some(kept) = self.explain.answers.get_mut(&key) {
-                        kept.0.ground(Some((**g).clone()), &x.files);
-                    }
-                }
-            }
-        }
-        self.guardrails.guards.insert(key, guard);
+        self.guardrails.guards.insert(key, (generation, guard));
+        self.ground_explanations(key);
         Vec::new()
     }
 

@@ -3,7 +3,7 @@ use std::time::Duration;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
 
 use super::*;
-use crate::app::{Msg, View};
+use crate::app::Msg;
 use crate::arch::Settings;
 use crate::explain::Explainer;
 use crate::explain::agent::Agent;
@@ -432,7 +432,7 @@ fn badges_are_checked_for_changes_against_a_model() {
     assert_eq!(app.update(Msg::ArchLoaded(Ok(scan))), []);
     let (_t, a) = analysis(Some(MODEL));
     let effects = app.update(Msg::ArchLoaded(Ok(a)));
-    let [Effect::CheckEntries(entries)] = effects.as_slice() else {
+    let [Effect::CheckEntries { entries, .. }] = effects.as_slice() else {
         panic!("{effects:?}");
     };
     assert_eq!(entries.len(), 1);
@@ -446,17 +446,20 @@ fn badges_are_checked_for_changes_against_a_model() {
         drift: 0,
         api: 2,
     };
-    let effects = app.update(Msg::EntriesChecked(vec![EntryBadge {
-        id: wt.id.clone(),
-        target: wt.target,
-        badge: Some(badge),
-    }]));
-    let [Effect::CheckEntries(entries)] = effects.as_slice() else {
+    let effects = app.update(checked(
+        &app,
+        vec![EntryBadge {
+            id: wt.id.clone(),
+            target: wt.target,
+            badge: Some(badge),
+        }],
+    ));
+    let [Effect::CheckEntries { entries, .. }] = effects.as_slice() else {
         panic!("{effects:?}");
     };
     assert_eq!(entries[0].id, "c1");
     assert_eq!(app.guardrails.badges[&wt.id], badge);
-    app.update(Msg::EntriesChecked(Vec::new()));
+    app.update(checked(&app, Vec::new()));
     // A branch's changes are checked when the branch list comes.
     let mut tip = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
     tip.id = "branch:feat".to_owned();
@@ -473,15 +476,17 @@ fn badges_are_checked_for_changes_against_a_model() {
     };
     let effects = app.update(Msg::Branches(Ok(list)));
     assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::CheckEntries(v) if v[0].id == "branch:feat")),
+        effects.iter().any(
+            |e| matches!(e, Effect::CheckEntries { entries: v, .. } if v[0].id == "branch:feat")
+        ),
         "{effects:?}"
     );
-    app.update(Msg::EntriesChecked(Vec::new()));
+    app.update(checked(&app, Vec::new()));
     // A commit is checked once; uncommitted work again as it changes.
     let effects = app.update(Msg::Worktree(Ok(Some(wt))));
-    assert!(matches!(effects.as_slice(), [Effect::CheckEntries(e)] if e.len() == 1));
+    assert!(
+        matches!(effects.as_slice(), [Effect::CheckEntries { entries: e, .. }] if e.len() == 1)
+    );
 }
 
 #[test]
@@ -498,13 +503,13 @@ fn only_the_newest_commits_get_badges_a_pass_at_a_time() {
     app.update(Msg::Commits(Ok(commits)));
     let (_t, a) = analysis(Some(MODEL));
     let effects = app.update(Msg::ArchLoaded(Ok(a)));
-    let [Effect::CheckEntries(first)] = effects.as_slice() else {
+    let [Effect::CheckEntries { entries: first, .. }] = effects.as_slice() else {
         panic!("{effects:?}");
     };
     let ids: Vec<&str> = first.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, ["c0", "c1"]);
     // Both newest commits are done: older history is never checked.
-    assert_eq!(app.update(Msg::EntriesChecked(Vec::new())), []);
+    assert_eq!(app.update(checked(&app, Vec::new())), []);
 }
 
 #[test]
@@ -524,18 +529,24 @@ fn an_answer_for_what_a_change_was_is_dropped() {
         drift: 0,
         api: 0,
     };
-    app.update(Msg::EntriesChecked(vec![EntryBadge {
-        id: "wt".to_owned(),
-        target: old,
-        badge: Some(badge),
-    }]));
+    app.update(checked(
+        &app,
+        vec![EntryBadge {
+            id: "wt".to_owned(),
+            target: old,
+            badge: Some(badge),
+        }],
+    ));
     assert_eq!(app.guardrails.badges["wt"], Badge::default(), "moved since");
     // A change that can't be checked any more loses its badge.
-    app.update(Msg::EntriesChecked(vec![EntryBadge {
-        id: "wt".to_owned(),
-        target: Target::WorkingTree,
-        badge: None,
-    }]));
+    app.update(checked(
+        &app,
+        vec![EntryBadge {
+            id: "wt".to_owned(),
+            target: Target::WorkingTree,
+            badge: None,
+        }],
+    ));
     assert!(!app.guardrails.badges.contains_key("wt"));
 }
 
@@ -592,37 +603,97 @@ fn the_model_file_changing_reads_the_architecture_again() {
 }
 
 #[test]
-fn a_change_check_is_kept_for_its_explanation() {
+fn a_change_check_is_kept_only_for_the_model_it_was_worked_out_against() {
     let mut app = app(false);
-    app.guardrails.pending_checks.extend([7, 8]);
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a.clone())));
+    let generation = app.guardrails.generation;
     app.update(Msg::ChangeChecked {
         key: 7,
+        generation,
         guard: Some(Box::new(Guard::default())),
     });
-    assert!(app.guardrails.guards[&7].is_some());
+    assert!(app.guardrails.current(7).is_some_and(|g| g.is_some()));
     app.update(Msg::ChangeChecked {
         key: 8,
+        generation,
         guard: None,
     });
-    assert!(app.guardrails.guards[&8].is_none());
-    // A check nobody asked for (or asked for against an older model).
+    assert_eq!(app.guardrails.current(8), Some(None));
+    // A check against an older model is dropped.
     app.update(Msg::ChangeChecked {
         key: 9,
+        generation: generation - 1,
         guard: Some(Box::new(Guard::default())),
     });
-    assert!(!app.guardrails.guards.contains_key(&9));
-    app.guardrails.pending_checks.insert(10);
-    let (_t, a) = analysis(Some(MODEL));
-    app.update(Msg::ArchLoaded(Ok(a)));
+    assert_eq!(app.guardrails.current(9), None);
+    // The model changes: every check of the old one goes.
+    let mut other = a;
+    other.model.ignore_paths.push("gen/**".to_owned());
+    app.update(Msg::ArchLoaded(Ok(other)));
+    assert_eq!(app.guardrails.generation, generation + 1);
+    assert_eq!(app.guardrails.current(7), None);
     app.update(Msg::ChangeChecked {
         key: 10,
+        generation,
         guard: None,
     });
-    assert!(
-        !app.guardrails.guards.contains_key(&10),
+    assert_eq!(
+        app.guardrails.current(10),
+        None,
         "the model changed meanwhile"
     );
-    assert!(matches!(app.views.last(), None | Some(View::Detail(_))));
+}
+
+#[test]
+fn an_older_read_of_the_model_landing_late_is_not_taken() {
+    let mut app = app(false);
+    app.tab = Tab::Arch;
+    let (_t, a) = analysis(Some(MODEL));
+    // The whole repository is read, then the model file changes and the
+    // model alone is read; the newer read lands first.
+    assert!(app.request_arch().contains(&Effect::LoadArch));
+    assert!(app.request_model().contains(&Effect::LoadModel));
+    let mut newer = a.model.clone();
+    newer.ignore_paths.push("gen/**".to_owned());
+    app.update(Msg::ModelLoaded(Ok(Some((
+        Box::new(newer.clone()),
+        Source::Committed,
+    )))));
+    let generation = app.guardrails.generation;
+    app.update(Msg::ArchLoaded(Ok(a)));
+    assert_eq!(
+        app.guardrails.generation, generation,
+        "the older read isn't taken"
+    );
+    assert_eq!(
+        app.guardrails.model.as_ref().map(|(m, _)| &**m),
+        Some(&newer)
+    );
+    assert!(
+        app.arch.analysis.is_some(),
+        "the tab still shows what it read"
+    );
+}
+
+#[test]
+fn badges_from_an_older_model_are_dropped() {
+    let mut app = app(false);
+    let wt = Entry::uncommitted();
+    app.update(Msg::Worktree(Ok(Some(wt.clone()))));
+    let (_t, a) = analysis(Some(MODEL));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    let generation = app.guardrails.generation;
+    app.guardrails.generation += 1;
+    app.update(Msg::EntriesChecked {
+        generation,
+        badges: vec![EntryBadge {
+            id: wt.id.clone(),
+            target: wt.target,
+            badge: Some(Badge::default()),
+        }],
+    });
+    assert!(app.guardrails.badges.is_empty());
 }
 
 #[test]
@@ -703,17 +774,28 @@ fn badges_asked_for_against_an_older_model_are_dropped() {
         drift: 0,
         api: 0,
     };
-    let effects = app.update(Msg::EntriesChecked(vec![EntryBadge {
-        id: Entry::uncommitted().id,
-        target: Target::WorkingTree,
-        badge: Some(badge),
-    }]));
+    let effects = app.update(checked(
+        &app,
+        vec![EntryBadge {
+            id: Entry::uncommitted().id,
+            target: Target::WorkingTree,
+            badge: Some(badge),
+        }],
+    ));
     assert!(
         app.guardrails.badges.is_empty(),
         "worked out against the old model"
     );
     assert!(
-        matches!(effects.as_slice(), [Effect::CheckEntries(e)] if e.len() == 1),
+        matches!(effects.as_slice(), [Effect::CheckEntries { entries: e, .. }] if e.len() == 1),
         "checked again: {effects:?}"
     );
+}
+
+/// The answer of a badge pass against the current model.
+fn checked(app: &App, badges: Vec<EntryBadge>) -> Msg {
+    Msg::EntriesChecked {
+        generation: app.guardrails.generation,
+        badges,
+    }
 }

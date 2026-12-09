@@ -271,8 +271,6 @@ pub struct Grounding {
     /// The part of the architecture model the change touches, or the
     /// repository's agent notes when it has no model, with the facts.
     pub context: String,
-    /// The deterministic check of the change, when there is a model.
-    pub guard: Option<Guard>,
 }
 
 /// An agent's explanation of a change, checked against the change's diff.
@@ -950,7 +948,6 @@ impl Explainer {
         groups: &agent::Groups,
     ) -> Result<Answer, String> {
         let context = grounding.map(|g| g.context.as_str());
-        let guard = || grounding.and_then(|g| g.guard.clone());
         let prompt = prompt(entry, files, self.max_diff_bytes, context);
         let model = self.model.as_deref().unwrap_or_default();
         // The prompt leaves out hunk bodies past the budget, so the full
@@ -962,7 +959,6 @@ impl Explainer {
             && let Some(saved) = cache.get(key)
             && let Ok(mut explanation) = Explanation::validate(&saved, files)
         {
-            explanation.ground(guard(), files);
             explanation.questions = self.questions(entry, files);
             return Ok(Answer {
                 explanation,
@@ -983,7 +979,6 @@ impl Explainer {
         if let Some(cache) = &self.cache {
             cache.put(key, extract_json(&out).unwrap_or(&out));
         }
-        explanation.ground(guard(), files);
         // Asking again keeps the questions: they belong to the change.
         explanation.questions = self.questions(entry, files);
         Ok(Answer {

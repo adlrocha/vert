@@ -97,19 +97,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
     let inner = block.inner(right);
     frame.render_widget(block, right);
     let selected = (app.arch.pane == Pane::Detail).then_some(app.arch.target);
-    let (lines, targets) = detail_lines(app, a, item, usize::from(inner.width), selected);
     let h = usize::from(inner.height);
+    let pane = (usize::from(inner.width), selected);
+    let mut scroll = app.arch.scroll;
+    let mut drawn = detail_lines(app, a, item, pane, scroll..scroll + h);
+    // Built for the rows on screen: when the cursor moves them, again.
+    let wanted = scrolled(scroll, h, &drawn, selected);
+    if wanted != scroll {
+        scroll = wanted;
+        drawn = detail_lines(app, a, item, pane, scroll..scroll + h);
+    }
+    let (lines, _) = drawn;
     let state: &mut ArchState = &mut app.arch;
     state.height = h;
     state.rows = lines.len();
-    if let Some(&row) = selected.and_then(|t| targets.get(t)) {
-        if row < state.scroll {
-            state.scroll = row;
-        } else if h > 0 && row >= state.scroll + h {
-            state.scroll = row + 1 - h;
-        }
-    }
-    state.scroll = state.scroll.min(lines.len().saturating_sub(h.max(1)));
+    state.scroll = scroll;
     let visible: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).take(h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
     ARCH_HINTS
@@ -390,14 +392,35 @@ fn flow_diagram(steps: &[String]) -> Diagram {
 
 /// Builds the right pane: text lines, and the row of each stop, in the
 /// order [`crate::app::arch_stops`] lists them.
+/// Where the detail pane scrolls to from `scroll`, `h` rows high, so the
+/// selected place of `drawn` shows.
+fn scrolled(
+    scroll: usize,
+    h: usize,
+    (lines, targets): &(Vec<Line<'static>>, Vec<usize>),
+    selected: Option<usize>,
+) -> usize {
+    let mut scroll = scroll;
+    if let Some(&row) = selected.and_then(|t| targets.get(t)) {
+        if row < scroll {
+            scroll = row;
+        } else if h > 0 && row >= scroll + h {
+            scroll = row + 1 - h;
+        }
+    }
+    scroll.min(lines.len().saturating_sub(h.max(1)))
+}
+
+/// The detail pane's lines for `item`, `pane` being its width and selected
+/// place, drawn in full in the rows `window`; with the row of each place.
 fn detail_lines(
     app: &App,
     a: &Analysis,
     item: ArchItem,
-    pane_width: usize,
-    selected: Option<usize>,
+    (pane_width, selected): (usize, Option<usize>),
+    window: std::ops::Range<usize>,
 ) -> (Vec<Line<'static>>, Vec<usize>) {
-    let mut out = Detail::new(pane_width, selected);
+    let mut out = Detail::new(pane_width, selected).within(window);
     match item {
         ArchItem::Map => {
             out.heading("Components and what they depend on");
