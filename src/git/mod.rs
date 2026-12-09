@@ -7,6 +7,7 @@ pub mod commit;
 pub mod diff;
 pub mod feed;
 pub mod overlap;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 
@@ -224,14 +225,7 @@ fn head_tree(repo: &Repository) -> Result<Option<Tree<'_>>, GitError> {
 pub(crate) fn make_diff(repo: &Repository, target: Target) -> Result<Diff<'_>, GitError> {
     let mut opts = DiffOptions::new();
     let mut diff = match target {
-        Target::WorkingTree => {
-            opts.include_untracked(true)
-                .recurse_untracked_dirs(true)
-                .show_untracked_content(true);
-            let tree = head_tree(repo)?;
-            repo.diff_tree_to_workdir_with_index(tree.as_ref(), Some(&mut opts))
-                .ctx("diff the working tree")?
-        }
+        Target::WorkingTree => return diff_to_workdir(repo, head_tree(repo)?.as_ref()),
         Target::Commit(oid) => {
             let commit = repo.find_commit(oid).ctx("find commit")?;
             let tree = commit.tree().ctx("read commit tree")?;
@@ -256,9 +250,32 @@ pub(crate) fn make_diff(repo: &Repository, target: Target) -> Result<Diff<'_>, G
         }
         Target::PullRequest(_) => return Err(GitError::NotLocal),
     };
-    diff.find_similar(Some(DiffFindOptions::new().renames(true)))
-        .ctx("detect renames")?;
+    find_renames(&mut diff)?;
     Ok(diff)
+}
+
+/// The checkout (index, files and untracked files) against `tree`, with
+/// renames detected: what the working tree's change and a change since a
+/// base share.
+pub(crate) fn diff_to_workdir<'r>(
+    repo: &'r Repository,
+    tree: Option<&Tree<'_>>,
+) -> Result<Diff<'r>, GitError> {
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true);
+    let mut diff = repo
+        .diff_tree_to_workdir_with_index(tree, Some(&mut opts))
+        .ctx("diff the working tree")?;
+    find_renames(&mut diff)?;
+    Ok(diff)
+}
+
+/// Pairs deleted and added files that are one file renamed.
+fn find_renames(diff: &mut Diff<'_>) -> Result<(), GitError> {
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))
+        .ctx("detect renames")
 }
 
 /// Computes the [`FileStat`] of delta `index` along with its patch (if textual).

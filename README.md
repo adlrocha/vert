@@ -99,6 +99,14 @@ in, and what deserves a second look.
   diff. The file reloads
   when it changes on disk, by an agent, your editor or anything else, and
   the marks follow the diff it was opened from.
+- **Architecture checks:** describe the parts of your code and the rules
+  between them in `.vert/arch.toml`, and `vert check` holds every file, or
+  only a change, to them: which part may depend on which, and which imports
+  a part must never use. It reads Rust, TypeScript (with TSX and
+  JavaScript) and Go with compiled-in tree-sitter grammars, so it runs
+  offline in milliseconds and needs no compiler or language server.
+  `vert arch init` writes a first model for you. See
+  [Architecture checks](#architecture-checks).
 - **Inherits your terminal theme:** it only uses the 16 ANSI colours.
 
 ## Install
@@ -138,6 +146,9 @@ vert                    # the repository containing the current directory
 vert ~/code/app         # or any path inside a repository
 vert pr 42              # open pull request #42's diff
 vert branch agent/auth  # open a branch or worktree's diff
+vert check              # hold the code to .vert/arch.toml (exit 1 on a violation)
+vert arch init          # write a first .vert/arch.toml
+vert arch status        # components, dependencies, violations
 ```
 
 `vert pr` and `vert branch` start on the Branches tab and open that line of
@@ -179,7 +190,7 @@ and looks for one in this order:
 If no token is found, the Branches tab says so and shows everything else.
 vert only reads from GitHub: it lists open pull requests with their check
 status, and fetches a pull request's diff when you open it. It never fetches
-or pushes; the only write to your repository is committing a fix's edits
+or pushes; the only writes to your repository are committing a fix's edits and, when you run `vert arch init`, writing `.vert/arch.toml`
 (see [Fixes](#fixes)), which `--no-fix-commit` turns off. Besides your repository, vert sends one
 unauthenticated request a day to `api.github.com` for its own latest commit —
 no account, token or repository data involved — which is what powers the
@@ -475,12 +486,149 @@ file itself for the rest. Quitting vert stops any agent still working.
 is working in the same checkout, the two can edit the same files; fix a
 checkout whose agent is idle.
 
+### Architecture checks
+
+`.vert/arch.toml` describes the parts of a repository (components), how
+work flows through them, the dependency rules between them (boundaries),
+the properties changes must keep (invariants) and the decisions behind
+them. vert's own is in [`.vert/arch.toml`](.vert/arch.toml).
+
+```toml
+version = 1
+
+[components.app]
+paths = ["src/app.rs", "src/app/**"]
+role = "Pure state machine (Msg -> Vec<Effect>)"
+owns = ["App", "Msg", "Effect"]
+# Optional: any other dependency of app is drift.
+allow_components = ["ui", "git", "fix"]
+
+[components.ui]
+paths = ["src/ui/**"]
+role = "Draws the state"
+
+[components.jobs]
+paths = ["src/jobs.rs"]
+role = "Runs the I/O behind each Effect"
+
+[components.watch]
+paths = ["src/watch.rs"]
+
+[components.git]
+paths = ["src/git/**"]
+
+[components.fix]
+paths = ["src/fix.rs"]
+
+[[flows]]
+id = "change-to-screen"
+steps = ["watch", "app", "jobs", "ui"]
+summary = "File events become Msgs; App emits Effects; jobs runs the I/O; ui draws"
+
+[[boundaries]]
+id = "no-io-in-app"
+from = "app"
+forbid_components = ["jobs"]
+forbid_imports = ["std::fs", "std::net", "git2::Repository"]
+reason = "App::update must stay pure so it is testable without a terminal"
+
+[[invariants]]
+id = "fix-preserves-user-edits"
+scope = ["git", "fix"]
+rule = "A fix commit holds only the agent's edits"
+verified_by = ["src/git/commit.rs"]
+
+[[decisions]]
+id = "ansi-16-only"
+summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal theme"
+```
+
+- **Components** are globs over repository paths: `*` stays inside one
+  directory, `**` crosses them. A file belongs to the component whose
+  matching glob is most specific (has the most literal characters).
+- **Boundaries** are hard rules. `forbid_components` names components the
+  `from` component must not depend on; `forbid_imports` names imports it
+  must not use. An import pattern matches the import itself and anything
+  inside it after a `::` or `/`: `std::fs` matches `std::fs::File` but not
+  `std::fsx`, `net/http` matches `net/http/httptest`, and `fs` matches
+  `fs/promises` and `node:fs`. Imports are matched as written (a leading
+  `::` or `node:` aside). `use git2 as g;` is the import `git2`, so it is caught, but
+  a later path through the alias (`g::Repository::open()`) or through a
+  module brought in earlier (`use crate::explain::agent; agent::run()`) is
+  not: to keep a component out of another component, name it in
+  `forbid_components`, which follows where imports resolve. Test code (`tests/`, `tests.rs`, `*_test.go`,
+  `*.test.*`, `*.spec.*`, `__tests__/`, and Rust `#[cfg(test)]` modules) is
+  skipped unless the boundary sets `include_tests = true`.
+- **Drift** is where the code has moved away from the model without
+  breaking a rule: a dependency `allow_components` doesn't list, a source
+  file no component claims or several do, an item a component `owns` that
+  none of its files exports, or a `verified_by` file that is gone.
+- Hidden files and directories (`.github/`, `.storybook/`) and
+  `.gitignore`d paths are never read, in a whole-repository check or a
+  change (a deleted one is gone from the walk, so only `ignore_paths`
+  keeps its removed items out of the list), so a component made only of
+  them has no files.
+- `ignore_paths` lists globs no check looks at; it defaults to lock files,
+  `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
+  generated (`*.generated.*`), minified (`*.min.js`) and declaration
+  (`*.d.ts`) files. An item only an ignored file exports doesn't count as
+  owned.
+
+**What vert reads.** Imports, public items and tests, with compiled-in
+tree-sitter grammars; other languages are counted but not read.
+
+| Language | Imports | Resolved inside the repository through |
+| -------- | ------- | -------------------------------------- |
+| Rust | `use` trees (flattened), `mod`, `extern crate`, and inline paths into `crate`, `std` or a declared dependency | `crate::`, `super::`, `self::`, sibling modules and workspace crates, against `src/` (`foo.rs`, `foo/mod.rs`) |
+| TypeScript, TSX, JavaScript | `import`, `export … from`, `require()`, `import()` | relative paths (with extensions and `index` files), and the nearest `tsconfig.json`'s `paths` and `baseUrl` |
+| Go | `import` specs | the nearest `go.mod`'s module path, to the package directory |
+
+**`vert check`** exits 0 when the code holds to `.vert/arch.toml`, 1 when
+it breaks a boundary (or drifts, with `--strict`), and 2 when the model or
+the repository can't be read. Each violation names the file, line, rule and
+import. It never needs the network.
+
+| Option | Meaning |
+| ------ | ------- |
+| `--diff [BASE]` | Check only what changed since BASE (from where it meets `HEAD`), uncommitted work included, and list the public items it added, removed or changed. Without BASE, only uncommitted changes. Give the path before it: `vert check ~/app --diff main` |
+| `--working` | Only uncommitted changes, like `--diff` without BASE |
+| `--json` | The report as JSON, for coding agents and CI |
+| `--strict` | Fail on drift too, when the check left files out past `--arch-max-files`, and when it couldn't read a path: a source file that isn't UTF-8 text, a directory it can't open, or a link to a directory or source file (links aren't followed). With `--diff`/`--working`, drift is only undeclared dependencies and unmapped or ambiguous files |
+| `--cached` | Use the model `vert arch init --cache` kept for this repository instead of `.vert/arch.toml` |
+
+**`vert arch init`** writes `.vert/arch.toml`. It infers components from
+the files (the top-level modules, split further while one of them holds
+most of the code), then asks your coding agent once, read-only (a
+`--explain-cmd` runs unconfined, with your own permissions, as it does to
+explain), to name
+their roles and propose flows, boundaries, invariants and decisions. The
+agent gets the inferred components, the dependencies between them, each
+component's main public items, and the README and agent notes (up to
+`--explain-max-diff-kb`). vert checks the answer before writing anything:
+globs that match no file, unknown components, items and files, and
+boundaries the code already breaks are dropped, and files the answer left
+out keep their inferred component. `--scan-only` writes the inferred
+components alone, without an agent, and works offline; `--no-network`
+refuses the agent pass, even for a local `--explain-cmd`, so use
+`--scan-only` there. Each component's `allow_components` is grown to cover
+the dependencies the code has now, so `--strict` catches only the ones
+added later. It refuses to
+replace an existing file without `--force`, and never commits it.
+With `--cache` it keeps the model in vert's cache (`$XDG_CACHE_HOME/vert/arch`,
+readable only by you) instead, so nothing in the repository changes, and
+`vert check --cached` reads it.
+
+**`vert arch status`** lists the components with their file counts, the
+dependencies between them, and what a check finds (`--json` for a
+script). Without `.vert/arch.toml` it uses the cached model, else the
+inferred components.
+
 ### Options
 
 | Flag                     | Default | Meaning                                         |
 | ------------------------ | ------- | ----------------------------------------------- |
 | `--limit`                | 500     | Commits loaded into the feed and hotspots        |
-| `--module-depth`         | 1       | Directory depth that defines a module           |
+| `--module-depth`         | 1       | Directory depth that defines a module, and where `vert arch init` starts splitting the repository into components |
 | `--wide-modules`         | 3       | Modules touched for a change to count as wide   |
 | `--medium-lines` / `--large-lines` / `--xl-lines` | 50 / 200 / 1000 | Size thresholds (added + removed) |
 | `--debounce-ms`          | 300     | Quiet period before reacting to file changes    |
@@ -505,6 +653,7 @@ checkout whose agent is idle.
 | `--explain-cmd` / `VERT_EXPLAIN_CMD` | — | Shell command to use instead of a known agent |
 | `--explain-timeout-secs` / `VERT_EXPLAIN_TIMEOUT_SECS` | 600 | How long an agent may take to explain or fix |
 | `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers |
+| `--arch-max-files`       | 20000   | Most files an architecture check of the whole repository reads |
 
 ## Development
 
@@ -512,6 +661,7 @@ checkout whose agent is idle.
 cargo test --locked                          # unit, render and doc tests
 tests/install_test.sh                        # installer end-to-end tests
 cargo clippy --locked --all-targets -- -D warnings  # pedantic lints, zero warnings
+cargo run --locked -- check --strict                # vert's own architecture rules
 cargo fmt
 cargo llvm-cov --summary-only                # coverage
 ```
@@ -522,11 +672,15 @@ cargo llvm-cov --summary-only                # coverage
 file changes come in as `Msg`s. I/O goes out as `Effect`s, which `jobs::run`
 performs on worker threads. The binary (`main.rs`) is only terminal setup and
 the event loop, plus the effects that need the terminal or change what
-workers are handed: quitting, the editor, and switching the agent (`M`). This keeps all interaction logic testable without a terminal.
+workers are handed: quitting, the editor, and switching the agent (`M`).
+Before the event loop starts, it hands `vert check` and `vert arch` to
+`arch::cli::run`, which runs without the terminal UI. This keeps all interaction logic testable without a terminal.
 
 | Module      | Responsibility                                                   |
 | ----------- | ---------------------------------------------------------------- |
-| `git`       | Feed entries (with a per-commit cache), branches and worktrees, collisions between them, structured diffs, committing a fix's edits |
+| `git`       | Feed entries (with a per-commit cache), branches and worktrees, collisions between them, structured diffs, both sides of a change, committing a fix's edits |
+| `ast`       | Imports, public items and tests of Rust, TypeScript and Go files (tree-sitter), resolved to repository paths, and what a change did to them |
+| `arch`      | The architecture model (`.vert/arch.toml`), its deterministic check, the inferred and agent-refined model and its cache, and `vert check` / `vert arch` |
 | `github`    | `origin` detection, token lookup, open pull requests and their diffs |
 | `explain`   | Prompts, agent routing, answer validation and caching, questions (follow-ups and from the diff), diagram layout |
 | `fix`       | Fix prompts, the agent's summary of what it changed, and the fix commit's message |

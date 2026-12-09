@@ -7,6 +7,8 @@
 
 pub mod age;
 pub mod app;
+pub mod arch;
+pub mod ast;
 pub mod config;
 pub mod editor;
 pub mod explain;

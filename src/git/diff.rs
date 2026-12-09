@@ -2,7 +2,7 @@
 
 use git2::{Diff, Repository};
 
-use super::{Context, FileStat, GitError, Target, delta_stat, make_diff};
+use super::{Context, FileStat, GitError, Target, delta_stat, diff_to_workdir, make_diff};
 
 /// The role of a line in a hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,20 @@ mod hunk_tests {
 /// Returns [`GitError`] if the diff cannot be computed.
 pub fn load(repo: &Repository, target: Target) -> Result<Vec<FileDiff>, GitError> {
     read_files(&make_diff(repo, target)?)
+}
+
+/// Loads everything that changed since commit `base`, uncommitted work
+/// included: `base`'s tree against the working tree, with rename detection.
+///
+/// # Errors
+/// Returns [`GitError`] if `base` can't be read or the diff can't be
+/// computed.
+pub fn load_since(repo: &Repository, base: git2::Oid) -> Result<Vec<FileDiff>, GitError> {
+    let tree = repo
+        .find_commit(base)
+        .and_then(|c| c.tree())
+        .ctx("read the base tree")?;
+    read_files(&diff_to_workdir(repo, Some(&tree))?)
 }
 
 /// Parses a unified diff (as `git diff` or GitHub produce it).

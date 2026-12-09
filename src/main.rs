@@ -1,8 +1,9 @@
 //! vert: a terminal UI to understand what your agents are building.
 //!
 //! This binary is thin glue: terminal setup, the input thread, the event
-//! loop and the external editor. State lives in [`vert::app`] and I/O in
-//! [`vert::jobs`].
+//! loop and the external editor, plus handing `vert check` and `vert arch`
+//! to [`vert::arch::cli::run`] before any of that. State lives in
+//! [`vert::app`] and I/O in [`vert::jobs`].
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -28,7 +29,11 @@ const TICK: Duration = Duration::from_millis(120);
 const PARK_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
-    match run() {
+    let config = Config::parse();
+    if let Some(code) = vert::arch::cli::run(&config) {
+        return code;
+    }
+    match run(&config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vert: {e:#}");
@@ -64,8 +69,7 @@ impl Runtime {
     }
 }
 
-fn run() -> Result<()> {
-    let config = Config::parse();
+fn run(config: &Config) -> Result<()> {
     let labeler = config.labeler().context("invalid label thresholds")?;
     let start = config.start().map_err(anyhow::Error::msg)?;
     let repo = git::open(config.repo_path())?;
@@ -143,7 +147,7 @@ fn run() -> Result<()> {
     spawn_input(tx, Arc::clone(&rt.gate));
 
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &mut app, &mut rt, &config, &rx, effects);
+    let result = event_loop(&mut terminal, &mut app, &mut rt, config, &rx, effects);
     ratatui::restore();
     // Agents still explaining or fixing would work on unwatched.
     rt.jobs.agents.stop_all();

@@ -1,0 +1,180 @@
+# The architecture of vert, checked by `vert check`. See AGENTS.md for the
+# rules in prose; this file is what holds the code to them.
+
+version = 1
+
+[components.entry]
+paths = ["src/lib.rs", "src/main.rs"]
+role = "Crate root and the thin binary: terminal setup, the event loop, and dispatch of effects and subcommands"
+
+[components.app]
+paths = ["src/app.rs", "src/app/**"]
+role = "Pure Elm-style state machine: App::update(Msg) -> Vec<Effect>"
+owns = ["App", "Msg", "Effect"]
+allow_components = ["entry", "explain", "fix", "git", "github", "search", "support", "ui", "watch"]
+
+[components.ui]
+paths = ["src/ui/**", "src/theme.rs"]
+role = "Read-only ratatui rendering of App state, in the terminal's 16 ANSI colours"
+owns = ["draw"]
+
+[components.jobs]
+paths = ["src/jobs.rs"]
+role = "The I/O behind every Effect, run on worker threads and answered with a Msg"
+owns = ["run", "Context"]
+
+[components.explain]
+paths = ["src/explain/**"]
+role = "Explanations and questions by the user's own coding agent: prompts, agent runs, answer validation and caching"
+owns = ["Explainer", "Explanation"]
+
+[components.fix]
+paths = ["src/fix.rs"]
+role = "Fix prompts for a confined coding agent, and the commit message of its edits"
+owns = ["Fixer", "Request"]
+
+[components.git]
+paths = ["src/git/**"]
+role = "Reading the repository: feed entries, branches and worktrees, collisions, diffs, both sides of a change, and committing a fix's edits"
+allow_components = ["ast", "support"]
+
+[components.github]
+paths = ["src/github.rs"]
+role = "origin detection, tokens, open pull requests and their diffs"
+
+[components.arch]
+paths = ["src/arch/**"]
+role = "The architecture model (.vert/arch.toml), its deterministic check, bootstrap and cache, and vert check / vert arch"
+owns = ["ArchModel", "Checker"]
+allow_components = ["ast", "config", "explain", "git", "support"]
+
+[components.ast]
+paths = ["src/ast/**"]
+role = "Imports, exports and tests of Rust, TypeScript and Go files, read with compiled-in tree-sitter grammars"
+owns = ["FileFacts", "Repo"]
+allow_components = ["git"]
+
+[components.config]
+paths = ["src/config.rs"]
+role = "Command-line options and subcommands"
+owns = ["Config"]
+
+[components.watch]
+paths = ["src/watch.rs"]
+role = "File watching, ignoring reads and .gitignored paths"
+
+[components.search]
+paths = ["src/search.rs"]
+role = "Fuzzy file names and content search"
+
+[components.support]
+paths = ["src/labels.rs", "src/hotspots.rs", "src/highlight.rs", "src/age.rs", "src/editor.rs"]
+role = "Small pure helpers: labels, hotspots, syntax highlighting, ages, and the editor command"
+
+[components.build]
+paths = ["build.rs"]
+role = "Records the commit vert is built from"
+
+[[flows]]
+id = "change-to-screen"
+steps = ["watch", "app", "jobs", "ui"]
+summary = "File-system events become Msgs; App::update returns Effects; jobs performs the I/O and answers with Msgs; ui draws the new state"
+
+[[flows]]
+id = "explain-a-change"
+steps = ["app", "jobs", "explain", "ui"]
+summary = "x in a diff asks the agent through jobs; the checked explanation comes back as a Msg and is drawn"
+
+[[flows]]
+id = "fix-a-change"
+steps = ["app", "jobs", "fix", "git"]
+summary = "f sends feedback to a confined agent; vert commits only its edits"
+
+[[flows]]
+id = "check-the-architecture"
+steps = ["config", "arch", "git", "ast"]
+summary = "vert check opens the repository (and, with --diff, both sides of a change), reads the files with tree-sitter and holds them to .vert/arch.toml"
+
+[[boundaries]]
+id = "no-io-in-app"
+from = "app"
+forbid_components = ["jobs", "config"]
+forbid_imports = ["std::fs", "std::net", "std::process", "std::thread", "std::env", "git2::Repository", "ureq", "notify", "crossterm::terminal", "crate::explain::agent::run"]
+reason = "App::update must stay pure so interaction logic is testable without a terminal"
+
+[[boundaries]]
+id = "ui-renders-only"
+from = "ui"
+forbid_components = ["jobs", "config", "entry", "watch", "fix"]
+forbid_imports = ["std::fs", "std::net", "std::process", "std::thread", "git2", "ureq", "notify", "crate::explain::agent"]
+reason = "ui renders App state read-only; rendering never performs I/O or runs agents"
+
+[[boundaries]]
+id = "ast-reads-only"
+from = "ast"
+forbid_components = ["app", "ui", "jobs", "explain", "fix", "arch", "config"]
+forbid_imports = ["std::process", "std::net", "ureq"]
+reason = "Structural facts come from compiled-in grammars and small file reads, never from running a compiler or language server"
+
+[[boundaries]]
+id = "arch-has-no-ui"
+from = "arch"
+forbid_components = ["app", "ui", "watch", "jobs"]
+reason = "The architecture check runs headless (vert check) as well as in the TUI"
+
+[[boundaries]]
+id = "git-stays-local"
+from = "git"
+forbid_components = ["github", "jobs", "app", "ui"]
+forbid_imports = ["ureq", "std::net"]
+reason = "git reads the local repository; GitHub is only reached through github"
+
+[[invariants]]
+id = "pure-update"
+scope = ["app"]
+rule = "App::update performs no I/O: every side effect is an Effect handled in jobs::run (or main.rs for quit, the editor and SetAgent)"
+verified_by = ["src/app/tests.rs"]
+
+[[invariants]]
+id = "fix-preserves-user-edits"
+scope = ["git", "fix"]
+rule = "Committing a fix applies only the agent's edits on top of HEAD and preserves existing uncommitted work"
+verified_by = ["src/git/commit.rs"]
+
+[[invariants]]
+id = "agent-output-is-untrusted"
+scope = ["explain", "fix", "arch"]
+rule = "Agent output is sanitized with highlight::sanitize before it reaches the terminal, and every hunk pointer or path it gives is checked against the real diff or repository"
+verified_by = ["src/explain/mod.rs", "src/arch/bootstrap.rs"]
+
+[[invariants]]
+id = "agents-are-bounded"
+scope = ["explain", "jobs", "arch"]
+rule = "Every agent run has an explicit Access, a timeout and capped output, and is tracked in agent::Groups so it is stopped when vert exits"
+verified_by = ["src/explain/agent.rs"]
+
+[[invariants]]
+id = "owner-only-caches"
+scope = ["explain", "arch"]
+rule = "Answer and model caches are readable by their owner only: 0700 directories, 0600 files"
+verified_by = ["src/explain/cache.rs", "src/arch/cache.rs"]
+
+[[decisions]]
+id = "ansi-16-only"
+summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal theme"
+
+[[decisions]]
+id = "agents-via-cli"
+summary = "Models are reached through the coding agents already installed (Claude Code, Codex, pi), never API keys or SDKs"
+
+[[decisions]]
+id = "thresholds-are-options"
+summary = "Thresholds and caps are command-line options, not constants"
+
+[[decisions]]
+id = "tree-sitter-only"
+summary = "Structural facts come from compiled-in tree-sitter grammars; vert never runs compilers or language servers"
+
+[[decisions]]
+id = "fixes-never-push"
+summary = "vert commits a fix's edits itself, only what the agent changed, and never pushes"

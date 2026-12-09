@@ -32,7 +32,9 @@ pub struct Config {
     #[arg(long, global = true, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: u32,
 
-    /// Directory depth that defines a module (1 = top-level folders).
+    /// Directory depth that defines a module (1 = top-level folders); also
+    /// the depth `vert arch init` and the Arch tab start from when they
+    /// infer components.
     #[arg(long, global = true, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     pub module_depth: u16,
 
@@ -163,6 +165,11 @@ pub struct Config {
     /// checkout's branch when the agent is done.
     #[arg(long, global = true, env = "VERT_NO_FIX_COMMIT")]
     pub no_fix_commit: bool,
+
+    /// Most files an architecture check of the whole repository reads
+    /// (`vert check`, `vert arch`); the rest are left out.
+    #[arg(long, global = true, default_value_t = 20_000, value_parser = clap::value_parser!(u32).range(1..))]
+    pub arch_max_files: u32,
 }
 
 /// A line of work to open on start, with the diff already showing.
@@ -184,6 +191,86 @@ pub enum Open {
         /// Any path inside the git repository.
         path: Option<PathBuf>,
     },
+    /// Check the code against its architecture model (`.vert/arch.toml`).
+    /// Exits 0 when it holds, 1 on boundary violations (or, with --strict,
+    /// drift and files it couldn't check), 2 when the model or repository
+    /// can't be read.
+    Check(CheckArgs),
+    /// Create or summarise the architecture model.
+    Arch {
+        /// What to do.
+        #[command(subcommand)]
+        command: ArchCommand,
+    },
+}
+
+/// Options of `vert check`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
+pub struct CheckArgs {
+    /// Any path inside the git repository.
+    pub path: Option<PathBuf>,
+    /// Check only what changed since BASE (a branch, tag or commit, from
+    /// where it meets HEAD), uncommitted work included; without BASE, only
+    /// uncommitted changes. Give the path before it.
+    #[arg(long, value_name = "BASE", num_args = 0..=1, default_missing_value = "")]
+    pub diff: Option<String>,
+    /// Check only uncommitted changes (`--diff` without a base).
+    #[arg(long, conflicts_with = "diff")]
+    pub working: bool,
+    /// Print the report as JSON, for coding agents and CI.
+    #[arg(long)]
+    pub json: bool,
+    /// Fail on drift too (undeclared dependencies, unmapped files, missing
+    /// owned items; with `--diff`/`--working`, only dependencies and
+    /// unmapped or ambiguous files are checked), on files left out past
+    /// `--arch-max-files`, and on paths it couldn't read: source files that
+    /// aren't UTF-8 text, unreadable directories, and links to directories
+    /// or source files.
+    #[arg(long)]
+    pub strict: bool,
+    /// Check against the model vert cached for this repository instead of
+    /// `.vert/arch.toml`.
+    #[arg(long)]
+    pub cached: bool,
+}
+
+/// What `vert arch` does.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ArchCommand {
+    /// Write `.vert/arch.toml`: components inferred from the files, refined
+    /// by one run of the coding agent (read-only; a `--explain-cmd` runs
+    /// unconfined) into roles, flows, boundaries, invariants and decisions.
+    /// `--explain-agent`, `--explain-model`, `--explain-timeout-secs` and
+    /// `--explain-max-diff-kb` pick and budget that run.
+    Init {
+        /// Any path inside the git repository.
+        path: Option<PathBuf>,
+        /// Replace an existing `.vert/arch.toml`.
+        #[arg(long)]
+        force: bool,
+        /// Write the inferred components alone, without asking an agent
+        /// (works offline).
+        #[arg(long)]
+        scan_only: bool,
+        /// Keep the model in vert's cache instead of writing
+        /// `.vert/arch.toml`: nothing in the repository changes, and
+        /// `vert check --cached` reads it.
+        #[arg(long, conflicts_with = "force")]
+        cache: bool,
+    },
+    /// Summarise the components, the dependencies between them, and what
+    /// a check finds.
+    Status {
+        /// Any path inside the git repository.
+        path: Option<PathBuf>,
+        /// Print the summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Config {
@@ -191,7 +278,16 @@ impl Config {
     #[must_use]
     pub fn repo_path(&self) -> &Path {
         match &self.open {
-            Some(Open::Pr { path: Some(p), .. } | Open::Branch { path: Some(p), .. }) => p,
+            Some(
+                Open::Pr { path: Some(p), .. }
+                | Open::Branch { path: Some(p), .. }
+                | Open::Check(CheckArgs { path: Some(p), .. })
+                | Open::Arch {
+                    command:
+                        ArchCommand::Init { path: Some(p), .. }
+                        | ArchCommand::Status { path: Some(p), .. },
+                },
+            ) => p,
             _ => &self.path,
         }
     }
@@ -202,7 +298,7 @@ impl Config {
     /// Explains why it can't be opened: a pull request needs GitHub.
     pub fn start(&self) -> Result<Option<Start>, String> {
         match &self.open {
-            None => Ok(None),
+            None | Some(Open::Check(_) | Open::Arch { .. }) => Ok(None),
             Some(Open::Pr { .. }) if self.no_network => {
                 Err("`vert pr` reads the pull request from GitHub; drop --no-network".to_owned())
             }
@@ -416,6 +512,19 @@ impl Config {
         usize::try_from(self.explain_max_diff_kb)
             .unwrap_or(usize::MAX)
             .saturating_mul(1024)
+    }
+
+    /// How to look at the repository's architecture: vert's model cache,
+    /// `--arch-max-files` and `--module-depth`.
+    #[must_use]
+    pub fn arch_settings(&self) -> crate::arch::Settings {
+        crate::arch::Settings {
+            cache: Some(crate::arch::cache::ArchCache::new(
+                cache_dir().join("vert/arch"),
+            )),
+            max_files: usize::try_from(self.arch_max_files).unwrap_or(usize::MAX),
+            depth: usize::from(self.module_depth),
+        }
     }
 
     /// Search-result cap as a `usize`.
@@ -699,6 +808,59 @@ mod tests {
         assert_eq!(pi.map(|f| f.agent), Ok(agent::Agent::Pi), "pi when named");
         let offline = fixer_with(&["claude"], &["--no-network"]);
         assert!(offline.is_err_and(|e| e.contains("--no-network")));
+    }
+
+    #[test]
+    fn parses_check_and_arch_subcommands() {
+        let check = Config::parse_from([
+            "vert", "check", "../app", "--diff", "main", "--json", "--strict",
+        ]);
+        assert_eq!(check.start(), Ok(None));
+        assert_eq!(check.repo_path(), Path::new("../app"));
+        let Some(Open::Check(args)) = &check.open else {
+            panic!("check")
+        };
+        assert_eq!(args.diff.as_deref(), Some("main"));
+        assert!(args.json && args.strict && !args.cached && !args.working);
+        let working = Config::parse_from(["vert", "check", "--diff"]);
+        let Some(Open::Check(args)) = &working.open else {
+            panic!("check")
+        };
+        assert_eq!(args.diff.as_deref(), Some(""));
+        assert_eq!(working.repo_path(), Path::new("."));
+        assert!(Config::try_parse_from(["vert", "check", "--diff", "x", "--working"]).is_err());
+
+        let init = Config::parse_from([
+            "vert",
+            "arch",
+            "init",
+            "repo",
+            "--scan-only",
+            "--no-network",
+        ]);
+        assert_eq!(init.repo_path(), Path::new("repo"));
+        assert_eq!(
+            init.open,
+            Some(Open::Arch {
+                command: ArchCommand::Init {
+                    path: Some(PathBuf::from("repo")),
+                    force: false,
+                    scan_only: true,
+                    cache: false,
+                }
+            })
+        );
+        let status = Config::parse_from(["vert", "arch", "status", "x", "--arch-max-files", "9"]);
+        assert_eq!(status.repo_path(), Path::new("x"));
+        assert_eq!(status.arch_settings().max_files, 9);
+        assert_eq!(status.arch_settings().depth, 1);
+        assert!(status.arch_settings().cache.is_some());
+        assert!(Config::try_parse_from(["vert", "arch"]).is_err());
+        assert!(Config::try_parse_from(["vert", "--arch-max-files", "0"]).is_err());
+        assert_eq!(
+            Config::parse_from(["vert", "./check"]).repo_path(),
+            Path::new("./check")
+        );
     }
 
     #[test]
