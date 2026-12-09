@@ -2,7 +2,7 @@
 //!
 //! [`skeleton`] infers one offline from the files alone: components from
 //! the top-level modules (split further while one of them holds most of
-//! the code), with no rules. [`refine`] then asks the explaining agent,
+//! the code), with no rules. [`Survey::refine`] then asks the explaining agent,
 //! read-only, once: it gets the skeleton, the real dependency graph, the
 //! main public items of each component and the README and agent notes, and
 //! answers with roles, flows, boundaries, invariants and decisions.
@@ -82,7 +82,8 @@ fn sub_key(key: &str, path: &str) -> String {
 
 /// A model inferred from the files alone: components from the modules at
 /// `depth` (see [`module_of`]), the largest split while it holds most of
-/// the code. It has no rules; [`refine`] adds them.
+/// the code. It has no rules; [`Survey::refine`] adds
+/// them.
 #[must_use]
 pub fn skeleton(files: &[(String, FileFacts)], depth: usize) -> ArchModel {
     let base = ArchModel::default();
@@ -637,7 +638,8 @@ impl Survey {
         })
     }
 
-    /// The model `explainer`'s agent makes of it (see [`refine`]).
+    /// The model `explainer`'s agent makes of it, asked once and
+    /// read-only; [`from_agent`] checks its answer.
     ///
     /// # Errors
     /// A message for the user when the agent fails or its answer can't be

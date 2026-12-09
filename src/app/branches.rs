@@ -122,7 +122,7 @@ impl Row<'_> {
     }
 
     /// The name this row goes by: a branch or pull request head. A checkout's
-    /// directory name is matched separately, in [`named_like`].
+    /// directory name is matched separately, in `named_like`.
     #[must_use]
     pub fn name(&self) -> &str {
         match (self.branch, self.pull) {
