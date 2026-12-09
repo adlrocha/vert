@@ -518,12 +518,21 @@ impl<'m> Checker<'m> {
         }
     }
 
+    /// What [`walk`] finds at `root` with this model: listed once for all
+    /// the changes checked there.
+    #[must_use]
+    pub fn walk(&self, root: &Path) -> Walk {
+        walk(root, &self.matcher)
+    }
+
     /// Checks only the files a change touched, as they are after it, and
-    /// lists the public items it added, removed or changed.
+    /// lists the public items it added, removed or changed. `walk` is
+    /// [`Checker::walk`] of `repo`'s root.
     #[must_use]
     pub fn check_change(
         &self,
         repo: &ast::Repo,
+        walk: &Walk,
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
@@ -531,8 +540,6 @@ impl<'m> Checker<'m> {
         // the checkout doesn't hold (deleted, or added by a branch or
         // commit that isn't checked out) can't be asked about, so
         // `ignore_paths` alone judges it.
-        let walk = walk(repo.root(), &self.matcher);
-        let walked: BTreeSet<&String> = walk.files.iter().collect();
         // A changed file behind a link or an unreadable directory goes
         // unchecked, and says so.
         let hidden = |path: &str| {
@@ -549,7 +556,7 @@ impl<'m> Checker<'m> {
             .iter()
             .filter(|f| {
                 let path = &f.stat.path;
-                if walked.contains(path) {
+                if walk.files.binary_search(path).is_ok() {
                     true
                 } else if f.stat.status == FileStatus::Deleted
                     || std::fs::symlink_metadata(repo.root().join(path)).is_err()

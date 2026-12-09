@@ -1245,3 +1245,12 @@ fn a_diff_reloaded_before_its_file_arrives_still_marks_the_file() {
     });
     assert_eq!(file_view(&app).marks, BTreeSet::from([2, 25]));
 }
+
+#[test]
+fn a_step_stops_at_either_end_of_a_list() {
+    assert_eq!(step(1, 1, 3), 2);
+    assert_eq!(step(2, 5, 3), 2);
+    assert_eq!(step(1, -4, 3), 0);
+    assert_eq!(step(7, 0, 3), 2, "the list got shorter");
+    assert_eq!(step(7, 1, 0), 0, "an empty list");
+}

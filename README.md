@@ -11,7 +11,7 @@ in, and what deserves a second look.
 
 ```
  ◆ vert │ nibble  ⎇ main                                              ✦ 2 new  ● live
-  1 Branches    2 Feed    3 Hotspots    4 Search
+  1 Branches    2 Feed    3 Hotspots    4 Search    5 Arch
 
 ╭ Changes 143 ─────────────────────────────────────────────────────────────────────────╮
 │▌   now  working  Uncommitted changes across 2 modules               +26  ■■■■■  1 file│
@@ -668,8 +668,8 @@ cache, or inferred from the files), what the check finds and which
 languages it read. The outline lists:
 
 - **System map:** the components and the dependencies between them. A
-  dependency `allow_components` doesn't declare is drawn as changed (`~`),
-  one a boundary forbids as removed (`−`).
+  dependency `allow_components` doesn't declare has a yellow arrow, one a
+  boundary forbids a red one.
 - **Boundaries**, each ✓ or ⊘ with its violations, and the **invariants**.
 - **Components:** role, owned items (△ when no file exports one), what each
   depends on and is used by, the lines of work touching it (`●`), commits

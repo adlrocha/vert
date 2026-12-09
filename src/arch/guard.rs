@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use super::check::{CheckReport, Checker, EdgeFact, SAMPLES};
+use super::check::{CheckReport, Checker, EdgeFact, SAMPLES, Walk};
 use super::model::ArchModel;
 use crate::ast::{self, Sides, StructuralDelta};
 use crate::git::diff::FileDiff;
@@ -88,26 +88,24 @@ impl Guard {
     }
 }
 
-/// Checks a change against `model`. `files` is its diff, `sides` reads
-/// both sides of it and `root` is the checkout the new side is in.
-///
-/// # Errors
-/// A message when the model's globs can't be compiled.
+/// Checks a change with `checker`. `files` is its diff, `sides` reads both
+/// sides of it, `root` is the checkout the new side is in and `walk` is
+/// [`Checker::walk`] of it.
+#[must_use]
 pub fn check(
-    model: &ArchModel,
-    root: &Path,
+    checker: &Checker<'_>,
+    (root, walk): (&Path, &Walk),
     files: &[FileDiff],
     sides: &dyn Sides,
-) -> Result<Guard, String> {
-    let checker = Checker::new(model).map_err(|e| e.to_string())?;
+) -> Guard {
     let repo = ast::Repo::new(root);
-    let (report, delta) = checker.check_change(&repo, files, sides);
-    let new_edges = new_edges(&checker, &repo, &delta, (files, sides));
-    Ok(Guard {
+    let (report, delta) = checker.check_change(&repo, walk, files, sides);
+    let new_edges = new_edges(checker, &repo, &delta, (files, sides));
+    Guard {
         report,
         delta,
         new_edges,
-    })
+    }
 }
 
 /// The edges between components that `delta`'s added imports make and
@@ -489,7 +487,10 @@ mod tests {
             "src/app.rs".to_owned(),
             (Some(before.to_owned()), Some(after.to_owned())),
         )]));
-        let guard = check(&model(), t.path(), &files, &sides).expect("guard");
+        let model = model();
+        let checker = Checker::new(&model).expect("checker");
+        let walk = checker.walk(t.path());
+        let guard = check(&checker, (t.path(), &walk), &files, &sides);
         let rules: Vec<_> = guard
             .report
             .violations
@@ -514,10 +515,7 @@ mod tests {
         assert!(facts.contains("- app -> jobs (src/app.rs:2)"));
         assert!(facts.contains("- + fn view in src/app.rs"));
         assert!(facts.contains("- ~ fn update in src/app.rs"));
-        assert_eq!(
-            touched(&model(), &files),
-            BTreeSet::from(["app".to_owned()])
-        );
+        assert_eq!(touched(&model, &files), BTreeSet::from(["app".to_owned()]));
     }
 
     #[test]

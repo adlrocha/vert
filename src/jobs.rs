@@ -3,12 +3,14 @@
 //! Each job is a plain blocking function so it can run on a worker thread in
 //! the binary and be tested directly here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::app::{Effect, Msg, UpdateStatus};
+use crate::arch::check::{Checker, Walk};
 use crate::explain::{Explainer, Grounding};
 use crate::fix::Fixer;
 use crate::git::Target;
@@ -443,26 +445,26 @@ fn ground(
         let context = guard::notes_context(&root, notes_budget)?;
         return Some(Grounding { context });
     };
-    let found = check_change(&repo, &root, entry, files, &model);
+    let found = check_with(ctx, entry, files, &model);
     let context = guard::context(&model, files, found.as_ref());
     Some(Grounding { context })
 }
 
-/// Checks `entry`'s change against `model`, reading its sides from `repo`
-/// (checked out at `root`). A pull request without a local checkout has
-/// no new side to read, so it isn't checked.
+/// Checks `entry`'s change with `checker`, reading its sides from `repo`,
+/// checked out at `root`, which `walk` listed.
 fn check_change(
-    repo: &git2::Repository,
-    root: &Path,
+    (repo, root, walk): (&git2::Repository, &Path, &Walk),
     entry: &Entry,
     files: &[git::diff::FileDiff],
-    model: &crate::arch::model::ArchModel,
+    checker: &Checker<'_>,
 ) -> Option<crate::arch::guard::Guard> {
-    if matches!(entry.target, Target::PullRequest(_)) && entry.root.is_none() {
-        return None;
-    }
     let versions = git::versions::Versions::of(repo, entry.target, Some(root)).ok()?;
-    crate::arch::guard::check(model, root, files, &versions).ok()
+    Some(crate::arch::guard::check(
+        checker,
+        (root, walk),
+        files,
+        &versions,
+    ))
 }
 
 /// The answer to a [`Effect::CheckChange`] or [`Effect::CheckEntries`].
@@ -492,30 +494,43 @@ fn checked(ctx: &Context, effect: Effect) -> Option<Msg> {
 }
 
 /// The check of `entry`'s change, whose diff is `files`, against `model`;
-/// `None` when its checkout can't be read.
+/// `None` when its checkout can't be read. A pull request without a local
+/// checkout has no new side to read, so it isn't checked.
 fn check_with(
     ctx: &Context,
     entry: &Entry,
     files: &[git::diff::FileDiff],
     model: &crate::arch::model::ArchModel,
 ) -> Option<crate::arch::guard::Guard> {
+    if matches!(entry.target, Target::PullRequest(_)) && entry.root.is_none() {
+        return None;
+    }
     let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
     let root = git::workdir(&repo).ok()?;
-    check_change(&repo, &root, entry, files, model)
+    let checker = Checker::new(model).ok()?;
+    let walk = checker.walk(&root);
+    check_change((&repo, &root, &walk), entry, files, &checker)
 }
 
 /// Badges for `entries`: each change's diff checked against `model`.
-/// Pull requests, and changes whose diff can't be read, get none.
+/// Pull requests, and changes whose diff can't be read, get none. Each
+/// checkout is listed once, however many of its changes are checked.
 fn badges(
     ctx: &Context,
     entries: &[Entry],
     model: &crate::arch::model::ArchModel,
 ) -> Vec<crate::app::EntryBadge> {
-    let badge = |e: &Entry| {
+    let checker = Checker::new(model).ok();
+    let mut walks: HashMap<PathBuf, Walk> = HashMap::new();
+    let mut badge = |e: &Entry| {
+        let checker = checker.as_ref()?;
         let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
         let root = git::workdir(&repo).ok()?;
         let files = git::diff::load(&repo, e.target).ok()?;
-        Some(check_change(&repo, &root, e, &files, model)?.badge())
+        let walk = walks
+            .entry(root.clone())
+            .or_insert_with(|| checker.walk(&root));
+        Some(check_change((&repo, &root, walk), e, &files, checker)?.badge())
     };
     entries
         .iter()
@@ -1547,6 +1562,27 @@ mod tests {
             panic!("a model")
         };
         std::sync::Arc::from(model)
+    }
+
+    #[test]
+    fn a_badge_pass_checks_each_change_in_its_own_checkout() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // A file only the linked checkout has, and no component covers.
+        std::fs::write(linked.join("src/extra.rs"), "pub fn extra() {}\n").expect("write");
+        let mut here = Entry::blank(Target::WorkingTree);
+        here.id = "here".to_owned();
+        let mut there = Entry::blank(Target::WorkingTree);
+        there.id = "there".to_owned();
+        there.root = Some(linked);
+        let c = ctx(&t);
+        let found: Vec<_> = badges(&c, &[here.clone(), there, here], &model_of(&c))
+            .into_iter()
+            .map(|b| b.badge.map(|b| (b.violations, b.drift, b.api)))
+            .collect();
+        assert_eq!(found, [Some((1, 0, 0)), Some((0, 1, 1)), Some((1, 0, 0))]);
     }
 
     #[test]

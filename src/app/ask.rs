@@ -115,12 +115,7 @@ impl AnswerView {
 
     fn select(&mut self, delta: isize) {
         self.follow = true;
-        let len = self.targets().len();
-        self.target = if len == 0 {
-            0
-        } else {
-            self.target.saturating_add_signed(delta).min(len - 1)
-        };
+        self.target = super::step(self.target, delta, self.targets().len());
     }
 
     /// Selects the newest answer's first pointer and scrolls to the end, so

@@ -138,7 +138,9 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
             let sides =
                 Versions::of(&repo, Target::WorkingTree, Some(&root)).map_err(|e| describe(&e))?;
             (
-                checker.check_change(&facts, &files, &sides).0,
+                checker
+                    .check_change(&facts, &checker.walk(&root), &files, &sides)
+                    .0,
                 "uncommitted changes".to_owned(),
             )
         }
@@ -147,7 +149,9 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
             let files = git::diff::load_since(&repo, since).map_err(|e| describe(&e))?;
             let sides = Versions::since(&repo, since, &root);
             (
-                checker.check_change(&facts, &files, &sides).0,
+                checker
+                    .check_change(&facts, &checker.walk(&root), &files, &sides)
+                    .0,
                 format!("changes since {base}"),
             )
         }

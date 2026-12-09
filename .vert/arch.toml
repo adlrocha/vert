@@ -45,7 +45,7 @@ role = "origin detection, tokens, open pull requests and their diffs"
 
 [components.arch]
 paths = ["src/arch/**"]
-role = "The architecture model (.vert/arch.toml), its deterministic check, bootstrap and cache, and vert check / vert arch"
+role = "The architecture model (.vert/arch.toml), its deterministic check of the repository and of one change, bootstrap and cache, questions about it, and vert check / vert arch"
 owns = ["ArchModel", "Checker"]
 allow_components = ["ast", "config", "explain", "git", "support"]
 

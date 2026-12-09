@@ -273,12 +273,7 @@ impl ArchState {
     }
 
     fn select(&mut self, delta: isize) {
-        let len = self.stops().len();
-        self.target = if len == 0 {
-            0
-        } else {
-            self.target.saturating_add_signed(delta).min(len - 1)
-        };
+        self.target = super::step(self.target, delta, self.stops().len());
     }
 }
 

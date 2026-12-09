@@ -164,13 +164,17 @@ pub struct ListPos {
     pub height: usize,
 }
 
+/// `index` moved by `delta` within a list of `len`: it stops at either end,
+/// and is 0 in an empty one.
+fn step(index: usize, delta: isize, len: usize) -> usize {
+    index
+        .saturating_add_signed(delta)
+        .min(len.saturating_sub(1))
+}
+
 impl ListPos {
     fn move_by(&mut self, delta: isize, len: usize) {
-        self.selected = if len == 0 {
-            0
-        } else {
-            self.selected.saturating_add_signed(delta).min(len - 1)
-        };
+        self.selected = step(self.selected, delta, len);
     }
 
     fn page(&self) -> isize {
