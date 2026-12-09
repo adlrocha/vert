@@ -703,8 +703,8 @@ for you to edit and commit; vert never commits it.
 
 **Questions.** `a` asks the agent about the architecture. It gets the
 model and what the check found, may read the code, and its answers appear
-in the outline as `Q1`, `Q2`, …. Answers are cached under the model and
-question; one given before the model changed says so.
+in the outline as `Q1`, `Q2`, …. Answers are cached under the model, what
+the check found and the question; one given before the model changed says so.
 
 `.vert/arch.toml` and the code are watched: editing either reads the
 architecture again while the tab is open, or else when you next open it.

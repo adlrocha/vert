@@ -14,6 +14,7 @@ use super::model::{ArchModel, Matcher, ModelError, is_hidden_path};
 use crate::ast::{self, FileFacts, Language, Sides, StructuralDelta, Symbol};
 use crate::git::FileStatus;
 use crate::git::diff::FileDiff;
+use crate::labels::plural;
 
 /// What kind of boundary a violation breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -185,22 +186,44 @@ impl CheckReport {
         self.skipped_files + self.unread_files.len()
     }
 
+    /// `claim` (that nothing is wrong) as far as the check can make it:
+    /// with a ✓ when it read everything, else with a `?` and saying so.
+    #[must_use]
+    pub fn clean_claim(&self, claim: &str) -> String {
+        format!("{} {claim}{}", self.clean_mark(), self.clean_scope())
+    }
+
+    /// The mark of a check that found nothing wrong: ✓ only when it read
+    /// everything.
+    #[must_use]
+    pub const fn clean_mark(&self) -> &'static str {
+        if self.unchecked() == 0 { "✓" } else { "?" }
+    }
+
+    /// What a claim that nothing is wrong has to add.
+    pub(super) const fn clean_scope(&self) -> &'static str {
+        if self.unchecked() == 0 {
+            ""
+        } else {
+            " in what was read"
+        }
+    }
+
     /// What the check couldn't look at, a sentence each: files past
     /// `--arch-max-files`, and source files it couldn't read.
     #[must_use]
     pub fn left_out(&self) -> Vec<String> {
-        let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
         let mut lines = Vec::new();
         if self.skipped_files > 0 {
             lines.push(format!(
                 "{} left out past --arch-max-files",
-                count(self.skipped_files, "file")
+                plural(self.skipped_files, "file")
             ));
         }
         if let Some(first) = self.unread_files.first() {
             lines.push(format!(
                 "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
-                count(self.unread_files.len(), "path")
+                plural(self.unread_files.len(), "path")
             ));
         }
         lines

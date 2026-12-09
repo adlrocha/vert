@@ -3,8 +3,9 @@
 //!
 //! The agent gets the model as TOML and what the last check found, so it
 //! starts from the components and rules instead of rediscovering them.
-//! Answers are kept in the explanation cache, by agent, model and question,
-//! so asking the same thing about the same model again costs nothing.
+//! Answers are kept in the explanation cache, by agent, model, what the
+//! check found and question, so asking the same thing again costs nothing
+//! until one of them changes.
 
 use std::fmt::Write as _;
 use std::path::Path;

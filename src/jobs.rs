@@ -1464,6 +1464,33 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_s_imports_resolve_against_its_own_files() {
+        let t = arch_repo();
+        let c = ctx(&t);
+        t.write(
+            crate::arch::MODEL_PATH,
+            "version = 1\n[components.app]\npaths = [\"src/app.rs\"]\n[components.lib]\npaths = [\"src/lib.rs\"]\n[components.jobs]\npaths = [\"src/jobs/**\"]\n[[boundaries]]\nid = \"pure\"\nfrom = \"app\"\nforbid_components = [\"jobs\"]\n",
+        );
+        t.write("src/app.rs", "pub struct App;\n");
+        let base = t.commit("clean");
+        t.write("src/lib.rs", "mod app;\nmod jobs;\n");
+        t.write("src/jobs/mod.rs", "pub fn run() {}\n");
+        t.write("src/app.rs", "use crate::jobs::run;\npub struct App;\n");
+        let head = t.commit("a forbidden module");
+        // The checkout is back at the base, without the module.
+        t.write("src/lib.rs", "mod app;\n");
+        t.write("src/app.rs", "pub struct App;\n");
+        std::fs::remove_dir_all(t.path().join("src/jobs")).expect("rm");
+        let mut e = Entry::blank(Target::Range {
+            base: Some(base),
+            head,
+        });
+        e.id = "branch:forbidden".to_owned();
+        let [b] = badges_of(&c, &e).try_into().expect("one");
+        assert_eq!(b.badge.expect("checked").violations, 1);
+    }
+
+    #[test]
     fn checks_changes_and_the_repository_against_the_model() {
         let t = arch_repo();
         let c = ctx(&t);

@@ -184,6 +184,8 @@ pub struct GuardState {
 pub enum Unchecked {
     /// There is no model to check it against.
     NoModel,
+    /// There is none because the last read of it failed.
+    Unreadable,
     /// The model or the check hasn't come yet.
     Pending,
     /// It can't be checked: a pull request, or an unreadable checkout.
@@ -215,15 +217,17 @@ impl GuardState {
     }
 
     /// The check of the diff `key` against the current model, or why there
-    /// is none to show.
+    /// is none to show. `failed` is whether the last read of the model did
+    /// ([`ArchState::error`]).
     ///
     /// # Errors
     /// Why not: see [`Unchecked`].
-    pub fn check(&self, key: u64) -> Result<&Guard, Unchecked> {
+    pub fn check(&self, key: u64, failed: bool) -> Result<&Guard, Unchecked> {
         match self.current(key) {
             Some(Some(guard)) => Ok(guard),
             Some(None) => Err(Unchecked::Unavailable),
             None if self.modelled() || self.model_load.in_flight => Err(Unchecked::Pending),
+            None if failed => Err(Unchecked::Unreadable),
             None => Err(Unchecked::NoModel),
         }
     }
@@ -1011,10 +1015,19 @@ impl App {
     /// would replace the committed one, or might: the last read failed (a
     /// `.vert/arch.toml` that doesn't parse is still the user's file), or
     /// what is on screen is older than a read under way or still to come.
+    /// While the agent describes the architecture there is a better model
+    /// coming, and a written one would keep it out: it waits for that.
     fn export_arch(&mut self) -> Vec<Effect> {
         let Some(a) = &self.arch.analysis else {
             return Vec::new();
         };
+        if self.arch.describing.is_some() {
+            self.notice = Some(
+                "The agent is still describing the architecture: w writes its model once it is done"
+                    .to_owned(),
+            );
+            return Vec::new();
+        }
         let committed = matches!(self.guardrails.model, Some((_, Source::Committed)));
         if a.source == Source::Committed
             || committed

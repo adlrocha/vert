@@ -12,11 +12,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::pane::{self, Detail, diagram_rows, legend, not_read, scrolled};
-use super::{Hints, clean_mark, clock, empty_state, panel, plural, spinner, truncate, width, wrap};
+use super::{Hints, clean_style, clock, empty_state, panel, spinner, truncate, width, wrap};
 use crate::app::{App, ArchItem, ArchState, Pane};
 use crate::arch::check::{CheckReport, DriftKind};
 use crate::arch::{Analysis, Source};
 use crate::explain::{Change, Diagram, Edge, Node};
+use crate::labels::plural;
 use crate::theme;
 
 /// Footer hints for the Arch tab.
@@ -110,15 +111,9 @@ fn draw_error(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn findings(r: &CheckReport) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     if r.violations.is_empty() {
-        let (mark, style) = clean_mark(r);
-        let read = if r.unchecked() > 0 {
-            " in what was read"
-        } else {
-            ""
-        };
         out.push(Span::styled(
-            format!("{mark} no boundary violations{read}"),
-            style,
+            r.clean_claim("no boundary violations"),
+            clean_style(r),
         ));
     } else {
         out.push(Span::styled(
@@ -230,8 +225,7 @@ fn outline_row(app: &App, a: &Analysis, item: ArchItem) -> (String, Style) {
             let id = a.model.boundaries.get(i).map_or("", |b| b.id.as_str());
             let broken = r.violations_of(id).count();
             if broken == 0 {
-                let (mark, style) = clean_mark(r);
-                (format!("{mark} {id}"), style)
+                (format!("{} {id}", r.clean_mark()), clean_style(r))
             } else {
                 (
                     format!("⊘ {id} {broken}"),
@@ -521,13 +515,9 @@ fn boundary(out: &mut Detail, a: &Analysis, i: usize) {
         out.blank();
         let broken: Vec<_> = a.report.violations_of(&b.id).collect();
         if broken.is_empty() {
-            let (mark, style) = clean_mark(&a.report);
-            if a.report.unchecked() == 0 {
-                out.text(&format!("{mark} The code keeps to it."), style);
-            } else {
-                out.text(&format!("{mark} The code vert read keeps to it."), style);
-                not_read(out, &a.report);
-            }
+            let r = &a.report;
+            out.text(&r.clean_claim("The code keeps to it"), clean_style(r));
+            not_read(out, r);
         } else {
             out.heading(&format!("⊘ {}", plural(broken.len(), "violation")));
             for v in broken {

@@ -52,7 +52,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             draw_crumbs(frame, tabs, &[app.tab.title(), &v.entry.short, "Explain"]);
             let asking = app.explain.question_asked(v.key);
             let fixes = app.explain.concern_fixes(v.key);
-            let guard = app.guardrails.check(v.key);
+            let guard = app.guardrails.check(v.key, app.arch.error.is_some());
             explain::draw(frame, body, v, (asking, fixes, guard), app.now, app.tick);
             explain::EXPLAIN_HINTS
         }
@@ -647,16 +647,6 @@ pub fn clock(secs: i64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// `"1 file"`, `"3 files"`.
-#[must_use]
-pub fn plural(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("{n} {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
 /// Module names for display, with the repository root shown as `(root)`.
 #[must_use]
 pub fn module_list(modules: &[String], sep: &str) -> String {
@@ -710,7 +700,7 @@ fn highlight(line: Line<'static>, selected: bool, width: usize) -> Line<'static>
 
 /// An architecture badge as spans: `⊘` violations in the removed colour,
 /// `△` drift in the warning colour, `◇` API changes in the info colour,
-/// each followed by a space; nothing for an empty badge.
+/// `?` files the check couldn't read in the warning colour, each followed by a space; nothing for an empty badge.
 fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
     badge
         .map(crate::arch::guard::Badge::parts)
@@ -729,14 +719,13 @@ fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// The mark of a check that found nothing wrong: a ✓ only when it read
-/// everything.
-fn clean_mark(report: &crate::arch::check::CheckReport) -> (&'static str, Style) {
-    if report.unchecked() == 0 {
-        ("✓", Style::default().fg(theme::ADDED))
+/// How [`crate::arch::check::CheckReport::clean_claim`] and its mark look.
+fn clean_style(report: &crate::arch::check::CheckReport) -> Style {
+    Style::default().fg(if report.unchecked() == 0 {
+        theme::ADDED
     } else {
-        ("?", Style::default().fg(theme::WARN))
-    }
+        theme::WARN
+    })
 }
 
 /// Left selection marker.
@@ -815,8 +804,6 @@ mod tests {
 
     #[test]
     fn wording_helpers() {
-        assert_eq!(plural(1, "file"), "1 file");
-        assert_eq!(plural(2, "file"), "2 files");
         let modules = vec![".".to_owned(), "src".to_owned()];
         assert_eq!(module_list(&modules, ", "), "(root), src");
     }
@@ -2654,7 +2641,7 @@ summary = "Only 16 colours"
         }
         select_arch(&mut app, crate::app::ArchItem::Boundary(0));
         let s = screen(&mut app, 160, 30);
-        assert!(s.contains("? The code vert read keeps to it."), "{s}");
+        assert!(s.contains("? The code keeps to it in what was read"), "{s}");
         assert!(!s.contains("✓"), "{s}");
     }
 

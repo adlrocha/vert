@@ -8,14 +8,15 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use super::feed::chips;
 use super::{
-    Hints, centered, empty_state, highlight, marker, pad, panel, plural, spans_width, spinner,
-    stat_spans, truncate, width,
+    Hints, centered, empty_state, highlight, marker, pad, panel, spans_width, spinner, stat_spans,
+    truncate, width,
 };
 use crate::age::relative;
 use crate::app::{App, PullStatus, Row, RowFilter};
 use crate::git::feed::Entry;
 use crate::git::overlap::{Level, Overlaps};
 use crate::github::Checks;
+use crate::labels::plural;
 use crate::theme;
 
 const HINTS: Hints = &[

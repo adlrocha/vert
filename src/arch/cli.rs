@@ -19,6 +19,7 @@ use crate::ast;
 use crate::config::{ArchCommand, CheckArgs, Config, Open};
 use crate::explain::agent::Groups;
 use crate::git::{self, Target, versions::Versions};
+use crate::labels::plural;
 
 /// `e` and the errors under it, as one line.
 fn describe(e: &dyn std::error::Error) -> String {
@@ -200,15 +201,6 @@ fn languages(report: &CheckReport) -> String {
     parts.join(", ")
 }
 
-/// `n` and `word`, with an `s` unless `n` is 1.
-fn plural(n: usize, word: &str) -> String {
-    match (n, word.strip_suffix('y')) {
-        (1, _) => format!("{n} {word}"),
-        (_, Some(stem)) => format!("{n} {stem}ies"),
-        _ => format!("{n} {word}s"),
-    }
-}
-
 /// A report for people.
 #[must_use]
 pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
@@ -235,10 +227,8 @@ fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -
     for line in report.left_out() {
         let _ = writeln!(s, "  {line}");
     }
-    if report.violations.is_empty() && report.unchecked() > 0 {
-        s.push_str("? no boundary violations in what was read\n");
-    } else if report.violations.is_empty() {
-        s.push_str("✓ no boundary violations\n");
+    if report.violations.is_empty() {
+        let _ = writeln!(s, "{}", report.clean_claim("no boundary violations"));
     } else {
         let _ = writeln!(
             s,

@@ -940,15 +940,35 @@ fn uncommitted_work_in_linked_worktrees_is_checked_as_it_changes() {
 #[test]
 fn a_diff_without_a_check_says_why() {
     let mut app = app(false);
-    assert_eq!(app.guardrails.check(7), Err(Unchecked::NoModel));
+    assert_eq!(
+        app.guardrails.check(7, app.arch.error.is_some()),
+        Err(Unchecked::NoModel)
+    );
     app.request_model();
-    assert_eq!(app.guardrails.check(7), Err(Unchecked::Pending), "reading");
+    assert_eq!(
+        app.guardrails.check(7, app.arch.error.is_some()),
+        Err(Unchecked::Pending),
+        "reading"
+    );
     app.update(Msg::ModelLoaded(Ok(None)));
-    assert_eq!(app.guardrails.check(7), Err(Unchecked::NoModel));
+    assert_eq!(
+        app.guardrails.check(7, app.arch.error.is_some()),
+        Err(Unchecked::NoModel)
+    );
+    app.request_model();
+    app.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
+    assert_eq!(
+        app.guardrails.check(7, app.arch.error.is_some()),
+        Err(Unchecked::Unreadable),
+        "a file that doesn't parse isn't a missing one"
+    );
     let (_t, a) = analysis(Some(MODEL));
     app.request_arch();
     app.update(Msg::ArchLoaded(Ok(a)));
-    assert_eq!(app.guardrails.check(7), Err(Unchecked::Pending));
+    assert_eq!(
+        app.guardrails.check(7, app.arch.error.is_some()),
+        Err(Unchecked::Pending)
+    );
     let generation = app.guardrails.generation;
     let mut came = |guard| {
         app.update(Msg::ChangeChecked {
@@ -956,7 +976,7 @@ fn a_diff_without_a_check_says_why() {
             generation,
             guard,
         });
-        app.guardrails.check(7).cloned()
+        app.guardrails.check(7, app.arch.error.is_some()).cloned()
     };
     assert_eq!(came(None), Err(Unchecked::Unavailable));
     assert_eq!(came(Some(Box::default())), Ok(Guard::default()));
@@ -1038,4 +1058,31 @@ fn a_change_that_moves_while_it_is_checked_takes_no_badge_from_before() {
     assert_eq!(asked(&effects), at(2).target, "and it is checked as it is");
     app.update(checked(&app, vec![badge(at(2).target)]));
     assert!(app.guardrails.badges.contains_key("moving"));
+}
+
+#[test]
+fn w_waits_for_the_agent_s_model() {
+    let mut app = app(true);
+    press(&mut app, KeyCode::Char('5'));
+    let (_s, scan) = analysis(None);
+    let effects = app.update(Msg::ArchLoaded(Ok(scan)));
+    assert_eq!(effects, [Effect::BootstrapArch]);
+    assert_eq!(press(&mut app, KeyCode::Char('w')), []);
+    assert!(!app.arch.confirm_export);
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("still describing"))
+    );
+    let (_c, described) = analysis(Some(MODEL));
+    let described = Box::new(Analysis {
+        source: Source::Cached,
+        ..*described
+    });
+    app.update(Msg::ArchBootstrapped(Ok(described.clone())));
+    let effects = press(&mut app, KeyCode::Char('w'));
+    assert!(
+        matches!(effects.as_slice(), [Effect::ExportArch { model, .. }] if **model == described.model),
+        "{effects:?}"
+    );
 }

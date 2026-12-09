@@ -115,8 +115,9 @@ impl Guard {
 }
 
 /// Checks a change with `checker`. `files` is its diff, `sides` reads both
-/// sides of it, `root` is the checkout the new side is in and `walk` is
-/// [`Checker::walk`] of it.
+/// sides of it, `root` is the checkout it is checked from and `walk` is
+/// [`Checker::walk`] of it. Imports resolve against the files there are
+/// after the change, checked out or not.
 #[must_use]
 pub fn check(
     checker: &Checker<'_>,
@@ -124,7 +125,9 @@ pub fn check(
     files: &[FileDiff],
     sides: &dyn Sides,
 ) -> Guard {
-    let repo = ast::Repo::new(root);
+    let repo = sides
+        .files()
+        .map_or_else(|| ast::Repo::new(root), |f| ast::Repo::over(root, f));
     let (report, delta) = checker.check_change(&repo, walk, files, sides);
     let new_edges = new_edges(checker, &repo, &delta, (files, sides));
     Guard {
@@ -348,10 +351,8 @@ pub fn facts(guard: &Guard) -> String {
     for line in r.left_out() {
         let _ = writeln!(out, "Not checked: {line}.");
     }
-    if r.violations.is_empty() && r.unchecked() > 0 {
-        out.push_str("Boundary violations: none in what was read.\n");
-    } else if r.violations.is_empty() {
-        out.push_str("Boundary violations: none.\n");
+    if r.violations.is_empty() {
+        let _ = writeln!(out, "Boundary violations: none{}.", r.clean_scope());
     } else {
         out.push_str("Boundary violations:\n");
         for v in &r.violations {

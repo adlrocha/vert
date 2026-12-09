@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    Hints, churn_bar, empty_state, highlight, marker, module_list, pad, panel, path_spans, plural,
+    Hints, churn_bar, empty_state, highlight, marker, module_list, pad, panel, path_spans,
     spans_width, spinner, stat_spans, truncate,
 };
 use crate::age::{ago, relative};
@@ -16,6 +16,7 @@ use crate::git::FileStatus;
 use crate::git::feed::Entry;
 use crate::hotspots::Grouping;
 use crate::labels::Size;
+use crate::labels::plural;
 use crate::theme;
 
 /// Minimum terminal width at which the preview pane is shown.

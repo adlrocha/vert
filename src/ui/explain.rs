@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::pane::{self, Detail, change_style, diagram_rows, legend, not_read, scrolled};
-use super::{Hints, clean_mark, clock, empty_state, panel, plural, spinner, truncate, wrap};
+use super::{Hints, clean_style, clock, empty_state, panel, spinner, truncate, wrap};
 use crate::app::{
     ConcernFix, ExplainView, Item, Pane, Status, Unchecked, concern_key, invariant_key, items,
     violation_key,
@@ -22,6 +22,7 @@ use crate::explain::{Change, Diagram, Explanation};
 use crate::git::commit::Outcome;
 use crate::git::short_id;
 use crate::highlight::sanitize;
+use crate::labels::plural;
 use crate::theme;
 
 /// Footer hints for the explain view.
@@ -213,13 +214,8 @@ fn draw_summary(
         let mut spans = vec![Span::raw(" ")];
         let badge = g.badge();
         if badge.violations == 0 {
-            let (mark, style) = clean_mark(&g.report);
-            let text = if g.report.unchecked() == 0 {
-                "no boundary broken"
-            } else {
-                "no boundary broken in what was read"
-            };
-            spans.push(Span::styled(format!("{mark} {text} "), style));
+            let claim = g.report.clean_claim("no boundary broken");
+            spans.push(Span::styled(format!("{claim} "), clean_style(&g.report)));
         }
         spans.extend(super::badge_spans(Some(badge)));
         let untested = v.explanation().map_or(0, |e| e.untested_behaviors);
@@ -336,8 +332,8 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
                     Style::default().fg(theme::REMOVED),
                 )
             } else if let Some(g) = &e.guard {
-                let (mark, style) = clean_mark(&g.report);
-                (format!("{mark} Guardrails"), style)
+                let r = &g.report;
+                (format!("{} Guardrails", r.clean_mark()), clean_style(r))
             } else {
                 // Nothing was checked: no tick for it.
                 ("○ Guardrails".to_owned(), theme::muted())
@@ -514,6 +510,7 @@ fn guardrails(
         None => out.text(
             match unchecked {
                 Some(Unchecked::NoModel) => "vert didn't check this change: there is no architecture model. Write .vert/arch.toml, or open the Arch tab (5).",
+                Some(Unchecked::Unreadable) => "vert can't check this change: it can't read the architecture model. The Arch tab (5) says why.",
                 Some(Unchecked::Unavailable) => "vert can't check this change: pull requests aren't checked (a branch's own diff is), and otherwise its checkout can't be read.",
                 Some(Unchecked::Pending) | None => "vert is checking this change…",
             },
@@ -579,13 +576,7 @@ fn guard_facts(out: &mut Detail, g: &Guard, marks: Option<ConcernMarks<'_>>) {
     let red = Style::default().fg(theme::REMOVED);
     not_read(out, r);
     if r.violations.is_empty() {
-        let (mark, style) = clean_mark(r);
-        let text = if r.unchecked() == 0 {
-            "No boundary broken."
-        } else {
-            "No boundary broken in what was read."
-        };
-        out.text(&format!("{mark} {text}"), style);
+        out.text(&r.clean_claim("No boundary broken"), clean_style(r));
     } else {
         out.heading("Boundaries broken");
         for v in &r.violations {
