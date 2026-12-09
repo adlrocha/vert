@@ -634,6 +634,9 @@ reason = "App stays pure"
         t.write(".gitignore", "generated.rs\n");
         t.write(".storybook/preview.ts", "import fs from 'fs';\n");
         t.write("generated.rs", "pub fn made() {}\n");
+        // An `.ignore` file counts too, as in the walk.
+        t.write(".ignore", "tools/\n");
+        t.write("tools/gen.rs", "pub fn tool() {}\n");
         let (whole, text) = vert(&t, &["check", "{repo}", "--strict"]);
         assert_eq!(whole, Ok(true), "{text}");
         let (change, text) = vert(&t, &["check", "{repo}", "--working", "--strict"]);

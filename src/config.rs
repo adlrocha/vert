@@ -190,8 +190,9 @@ pub enum Open {
         path: Option<PathBuf>,
     },
     /// Check the code against its architecture model (`.vert/arch.toml`).
-    /// Exits 0 when it holds, 1 on boundary violations (or drift with
-    /// --strict), 2 when the model or repository can't be read.
+    /// Exits 0 when it holds, 1 on boundary violations (or, with --strict,
+    /// drift and files it couldn't check), 2 when the model or repository
+    /// can't be read.
     Check(CheckArgs),
     /// Create or summarise the architecture model.
     Arch {
@@ -221,9 +222,10 @@ pub struct CheckArgs {
     /// Print the report as JSON, for coding agents and CI.
     #[arg(long)]
     pub json: bool,
-    /// Fail on drift too: undeclared dependencies, unmapped files, missing
-    /// owned items (with `--diff`/`--working`, only dependencies and
-    /// unmapped or ambiguous files are checked).
+    /// Fail on drift too (undeclared dependencies, unmapped files, missing
+    /// owned items; with `--diff`/`--working`, only dependencies and
+    /// unmapped or ambiguous files are checked), on files left out past
+    /// `--arch-max-files`, and on source files that aren't UTF-8 text.
     #[arg(long)]
     pub strict: bool,
     /// Check against the model vert cached for this repository instead of

@@ -516,12 +516,18 @@ impl<'m> Checker<'m> {
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
-        // The files the whole-repository walk would read, nothing else.
-        let git = git2::Repository::open(repo.root()).ok();
+        // The files the whole-repository walk reads, nothing else. A
+        // deleted file is gone from the walk, so `ignore_paths` alone
+        // judges it: its removed items are still reported.
+        let walked: BTreeSet<String> = walk(repo.root(), &self.matcher).into_iter().collect();
         let files: Vec<FileDiff> = files
             .iter()
             .filter(|f| {
-                !self.matcher.is_ignored(&f.stat.path) && walked(git.as_ref(), &f.stat.path)
+                if f.stat.status == FileStatus::Deleted {
+                    !self.matcher.is_ignored(&f.stat.path)
+                } else {
+                    walked.contains(&f.stat.path)
+                }
             })
             .cloned()
             .collect();
@@ -602,19 +608,7 @@ pub fn exported_names(facts: &FileFacts) -> impl Iterator<Item = String> + '_ {
 /// `max`.
 #[must_use]
 pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, usize) {
-    let mut files: Vec<String> = ignore::WalkBuilder::new(root)
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| {
-            e.path()
-                .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
-        .collect();
-    files.retain(|f| !matcher.is_ignored(f));
-    files.sort();
+    let mut files = walk(root, matcher);
     let mut read = 0;
     let mut skipped = 0;
     files.retain(|f| {
@@ -629,6 +623,29 @@ pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, u
     (files, skipped)
 }
 
+/// Every file a check may read in the repository at `root`, in name
+/// order: what `ignore::WalkBuilder` walks by default (no hidden files,
+/// nothing `.gitignore`d or in an `.ignore` file) and `matcher` doesn't
+/// ignore. The one answer to which files a check reads, for the whole
+/// repository and for a change alike.
+#[must_use]
+pub fn walk(root: &Path, matcher: &Matcher) -> Vec<String> {
+    let mut files: Vec<String> = ignore::WalkBuilder::new(root)
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            e.path()
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        })
+        .filter(|f| !matcher.is_ignored(f))
+        .collect();
+    files.sort();
+    files
+}
+
 /// Reads every file of `files` (paths in `repo`) that vert understands.
 #[must_use]
 pub fn scan(repo: &ast::Repo, files: &[String]) -> (Vec<(String, FileFacts)>, Vec<String>) {
@@ -641,14 +658,6 @@ pub fn scan(repo: &ast::Repo, files: &[String]) -> (Vec<(String, FileFacts)>, Ve
         }
     }
     (read, unread)
-}
-
-/// Whether the whole-repository walk reads `path`: it skips hidden files
-/// and directories and, in `git`, gitignored paths.
-#[must_use]
-pub fn walked(git: Option<&git2::Repository>, path: &str) -> bool {
-    !path.split('/').any(|part| part.starts_with('.'))
-        && !git.is_some_and(|g| g.is_path_ignored(path).unwrap_or(false))
 }
 
 #[cfg(test)]
