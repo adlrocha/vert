@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use agents::{AgentsState, Picker, model_hint, pick_name};
-pub use arch::{ArchItem, ArchQuestion, ArchState, ArchStop, EntryBadge, stops as arch_stops};
+pub use arch::{
+    ArchItem, ArchQuestion, ArchState, ArchStop, EntryBadge, GuardState, stops as arch_stops,
+};
 pub use ask::{AnswerView, Answered, AskDraft, AskState, Pending};
 pub use branches::{
     BranchRemoval, BranchesState, CollisionList, CollisionRow, PullStatus, Refresh, Removal, Row,
@@ -735,6 +737,8 @@ pub enum Msg {
     },
     /// The repository was read against its architecture model.
     ArchLoaded(Result<Box<crate::arch::Analysis>, String>),
+    /// The architecture model was read: `None` when there is none.
+    ModelLoaded(Result<Option<(Box<crate::arch::model::ArchModel>, crate::arch::Source)>, String>),
     /// The agent described the architecture: the repository read against
     /// the model it made, now cached.
     ArchBootstrapped(Result<Box<crate::arch::Analysis>, String>),
@@ -862,6 +866,9 @@ pub enum Effect {
     },
     /// Read the repository against its architecture model.
     LoadArch,
+    /// Read only the architecture model (`.vert/arch.toml`, else the
+    /// cached one), for the badges and checks outside the Arch tab.
+    LoadModel,
     /// Ask the agent, read-only, to describe the architecture, and cache
     /// its model.
     BootstrapArch,
@@ -917,8 +924,11 @@ pub struct App {
     pub ask: AskState,
     /// The agent and model in use, and the picker (`M`).
     pub agents: AgentsState,
-    /// The Arch tab and the architecture badges.
+    /// The Arch tab.
     pub arch: ArchState,
+    /// The model changes are checked against, the badges, and the checks
+    /// of explained diffs.
+    pub guardrails: GuardState,
     /// Stacked views (detail, file); the last one is on screen.
     pub views: Vec<View>,
     /// Whether the help overlay is shown.
@@ -981,7 +991,8 @@ impl App {
             fix: FixState::default(),
             ask: AskState::default(),
             agents: AgentsState::default(),
-            arch: ArchState::new(usize::try_from(DEFAULT_ARCH_CHECKS).unwrap_or(usize::MAX)),
+            arch: ArchState::default(),
+            guardrails: GuardState::new(usize::try_from(DEFAULT_ARCH_CHECKS).unwrap_or(usize::MAX)),
             views: Vec::new(),
             help: false,
             watch: WatchStatus::Live,
@@ -1069,14 +1080,7 @@ impl App {
                 result,
                 refresh,
                 file,
-            } => {
-                match result {
-                    Ok(files) if refresh => self.refresh_detail(*entry, files),
-                    Ok(files) => self.open_detail(*entry, files, file.as_deref()),
-                    Err(e) => self.notice = Some(format!("Could not load diff: {e}")),
-                }
-                Vec::new()
-            }
+            } => self.on_diff(*entry, result, refresh, file.as_deref()),
             Msg::Reloaded {
                 reload,
                 entry,
@@ -1128,12 +1132,13 @@ impl App {
                 let effects = self.on_fixed(id, result);
                 self.recheck_arch(effects)
             }
-            msg @ (Msg::ArchLoaded(_)
-            | Msg::ArchBootstrapped(_)
-            | Msg::ArchExported(_)
-            | Msg::ArchAnswered { .. }
-            | Msg::ChangeChecked { .. }
-            | Msg::EntriesChecked(_)) => self.on_arch_msg(msg),
+            Msg::ArchLoaded(result) => self.on_arch_loaded(result),
+            Msg::ModelLoaded(result) => self.on_model_loaded(result),
+            Msg::ArchBootstrapped(result) => self.on_arch_described(result),
+            Msg::ArchExported(result) => self.on_arch_exported(result),
+            Msg::ArchAnswered { question, result } => self.on_arch_answered(question, result),
+            Msg::ChangeChecked { key, guard } => self.on_change_checked(key, guard),
+            Msg::EntriesChecked(badges) => self.on_entries_checked(badges),
             Msg::Removed { removed, error } => {
                 let effects = self.request_branches();
                 self.notice =
@@ -1141,6 +1146,22 @@ impl App {
                 effects
             }
         }
+    }
+
+    /// A diff loaded: opened, or the open one refreshed.
+    fn on_diff(
+        &mut self,
+        entry: Entry,
+        result: Result<Vec<FileDiff>, String>,
+        refresh: bool,
+        file: Option<&str>,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(files) if refresh => self.refresh_detail(entry, files),
+            Ok(files) => self.open_detail(entry, files, file),
+            Err(e) => self.notice = Some(format!("Could not load diff: {e}")),
+        }
+        Vec::new()
     }
 
     fn on_files(&mut self, files: Vec<String>) -> Vec<Effect> {
@@ -1226,7 +1247,7 @@ impl App {
                 && self.views.is_empty()
                 && changes.contains(&Change::Workdir))
         {
-            effects.extend(self.request_arch());
+            effects.extend(self.refresh_arch());
         }
         effects.extend(self.request_worktree());
         if self.branches.loaded {
@@ -1264,6 +1285,7 @@ impl App {
     }
 
     fn recompute_hotspots(&mut self) {
+        self.refresh_activity();
         let entries: Vec<Entry> = self
             .feed
             .worktree
@@ -1570,7 +1592,7 @@ impl App {
     /// [`App::set_refresh`] says whether pull requests are wanted.
     pub fn open_tab(&mut self) -> Vec<Effect> {
         let mut effects = self.switch_tab(self.tab);
-        effects.extend(self.request_arch());
+        effects.extend(self.refresh_arch());
         effects
     }
 

@@ -319,6 +319,7 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::CheckChange { key, entry, files } => guard_message(ctx, key, &entry, &files),
         Effect::CheckEntries(entries) => Msg::EntriesChecked(badges(ctx, &entries)),
         Effect::LoadArch => Msg::ArchLoaded(analyze(ctx).map(Box::new)),
+        Effect::LoadModel => Msg::ModelLoaded(load_model(ctx)),
         Effect::BootstrapArch => Msg::ArchBootstrapped(bootstrap(ctx).map(Box::new)),
         Effect::ExportArch(model) => Msg::ArchExported(
             git::open(&ctx.workdir)
@@ -508,6 +509,17 @@ fn badges(ctx: &Context, entries: &[Entry]) -> Vec<crate::app::EntryBadge> {
             badge: badge(e),
         })
         .collect()
+}
+
+/// Reads the architecture model alone, without the repository.
+fn load_model(
+    ctx: &Context,
+) -> Result<Option<(Box<crate::arch::model::ArchModel>, crate::arch::Source)>, String> {
+    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    crate::arch::load(&root, repo.commondir(), &ctx.arch)
+        .map(|m| m.map(|(model, source)| (Box::new(model), source)))
+        .map_err(|e| e.to_string())
 }
 
 /// Reads and checks the whole repository against its model.
@@ -1375,6 +1387,40 @@ mod tests {
         t.commit("init");
         t.write("src/app.rs", "use std::fs;\npub struct App;\n");
         t
+    }
+
+    #[test]
+    fn the_model_is_read_alone() {
+        let t = arch_repo();
+        let Some(Msg::ModelLoaded(Ok(Some((_, crate::arch::Source::Committed))))) =
+            run(Effect::LoadModel, &ctx(&t))
+        else {
+            panic!("model")
+        };
+    }
+
+    #[test]
+    fn a_file_a_branch_adds_is_checked_though_the_checkout_lacks_it() {
+        let t = arch_repo();
+        let c = ctx(&t);
+        t.write("src/app.rs", "pub struct App;\n");
+        let base = t.commit("clean");
+        t.write("src/extra.rs", "pub fn extra() {}\n");
+        let head = t.commit("extra");
+        // Not in the checkout: as on a branch without a worktree.
+        std::fs::remove_file(t.path().join("src/extra.rs")).expect("rm");
+        let mut e = Entry::blank(Target::Range {
+            base: Some(base),
+            head,
+        });
+        e.id = "branch:extra".to_owned();
+        let [b] = badges_of(&c, &e).try_into().expect("one");
+        let badge = b.badge.expect("checked");
+        assert_eq!(
+            (badge.drift, badge.api),
+            (1, 1),
+            "unmapped and new: {badge:?}"
+        );
     }
 
     #[test]

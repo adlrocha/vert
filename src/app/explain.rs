@@ -1440,6 +1440,42 @@ mod tests {
             guard: Some(Box::default()),
         });
         assert!(view(&a).explanation().is_some_and(|e| e.guard.is_some()));
+        // The model changes: the newer check replaces the one shown.
+        let effects = a.update(Msg::ArchBootstrapped(Ok(Box::new(crate::arch::Analysis {
+            model: crate::arch::model::ArchModel {
+                ignore_paths: vec!["gen/**".to_owned()],
+                ..crate::arch::model::ArchModel::default()
+            },
+            source: crate::arch::Source::Cached,
+            report: crate::arch::check::CheckReport::default(),
+            files: Vec::new(),
+        }))));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CheckChange { key: k, .. } if *k == key)),
+            "a description that lands checks the open explanation: {effects:?}"
+        );
+        let edge = crate::arch::check::EdgeFact {
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            count: 1,
+            samples: Vec::new(),
+            first: None,
+        };
+        a.update(Msg::ChangeChecked {
+            key,
+            guard: Some(Box::new(crate::arch::guard::Guard {
+                new_edges: vec![edge],
+                ..crate::arch::guard::Guard::default()
+            })),
+        });
+        assert!(
+            view(&a)
+                .explanation()
+                .and_then(|e| e.guard.as_ref())
+                .is_some_and(|g| g.new_edges.len() == 1)
+        );
     }
 
     #[test]

@@ -424,7 +424,7 @@ fn f_drafts_a_fix_of_the_violation_selected() {
 #[test]
 fn badges_are_checked_for_changes_against_a_model() {
     let mut app = app(false);
-    app.arch.max_checks = 2;
+    app.guardrails.max_checks = 2;
     let wt = Entry::uncommitted();
     // No model yet: nothing to check against.
     assert_eq!(app.update(Msg::Worktree(Ok(Some(wt.clone())))), []);
@@ -455,7 +455,7 @@ fn badges_are_checked_for_changes_against_a_model() {
         panic!("{effects:?}");
     };
     assert_eq!(entries[0].id, "c1");
-    assert_eq!(app.arch.badges[&wt.id], badge);
+    assert_eq!(app.guardrails.badges[&wt.id], badge);
     app.update(Msg::EntriesChecked(Vec::new()));
     // A branch's changes are checked when the branch list comes.
     let mut tip = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
@@ -487,7 +487,7 @@ fn badges_are_checked_for_changes_against_a_model() {
 #[test]
 fn only_the_newest_commits_get_badges_a_pass_at_a_time() {
     let mut app = app(false);
-    app.arch.max_checks = 2;
+    app.guardrails.max_checks = 2;
     let commits: Vec<Entry> = (0..5)
         .map(|i| {
             let mut c = Entry::blank(Target::Commit(git2::Oid::ZERO_SHA1));
@@ -513,10 +513,12 @@ fn an_answer_for_what_a_change_was_is_dropped() {
     let (_t, a) = analysis(Some(MODEL));
     app.update(Msg::ArchLoaded(Ok(a)));
     let old = Target::Commit(git2::Oid::ZERO_SHA1);
-    app.arch
+    app.guardrails
         .checked
         .insert("wt".to_owned(), Target::WorkingTree);
-    app.arch.badges.insert("wt".to_owned(), Badge::default());
+    app.guardrails
+        .badges
+        .insert("wt".to_owned(), Badge::default());
     let badge = Badge {
         violations: 3,
         drift: 0,
@@ -527,14 +529,14 @@ fn an_answer_for_what_a_change_was_is_dropped() {
         target: old,
         badge: Some(badge),
     }]));
-    assert_eq!(app.arch.badges["wt"], Badge::default(), "moved since");
+    assert_eq!(app.guardrails.badges["wt"], Badge::default(), "moved since");
     // A change that can't be checked any more loses its badge.
     app.update(Msg::EntriesChecked(vec![EntryBadge {
         id: "wt".to_owned(),
         target: Target::WorkingTree,
         badge: None,
     }]));
-    assert!(!app.arch.badges.contains_key("wt"));
+    assert!(!app.guardrails.badges.contains_key("wt"));
 }
 
 #[test]
@@ -545,21 +547,40 @@ fn badges_go_when_the_model_they_were_worked_out_against_does() {
     let mut same = a.clone();
     same.source = Source::Scan;
     app.update(Msg::ArchLoaded(Ok(a)));
-    app.arch.badges.insert("c0".to_owned(), Badge::default());
+    app.guardrails
+        .badges
+        .insert("c0".to_owned(), Badge::default());
     app.update(Msg::ArchLoaded(Ok(same)));
-    assert!(app.arch.badges.is_empty(), "no model, no badges");
-    app.arch.badges.insert("c0".to_owned(), Badge::default());
-    // `.vert/arch.toml` deleted: the files alone describe the repository.
-    let (_s, scan) = analysis(None);
-    app.update(Msg::ArchLoaded(Ok(scan)));
-    assert!(app.arch.badges.is_empty());
+    assert!(app.guardrails.badges.is_empty(), "no model, no badges");
+    assert!(!app.guardrails.modelled());
+}
+
+#[test]
+fn outside_the_arch_tab_only_the_model_is_read() {
+    let mut app = app(false);
+    assert!(app.open_tab().contains(&Effect::LoadModel));
+    let (_t, a) = analysis(Some(MODEL));
+    let model = Box::new(a.model.clone());
+    app.update(Msg::ModelLoaded(Ok(Some((model, Source::Committed)))));
+    assert!(app.guardrails.modelled(), "badges and checks can run");
+    assert!(app.arch.analysis.is_none(), "the repository wasn't read");
+    // The tab reads the repository when it opens.
+    assert!(press(&mut app, KeyCode::Char('5')).contains(&Effect::LoadArch));
+    app.update(Msg::ArchLoaded(Ok(a)));
+    // Same model: going back to the tab reads nothing again.
+    press(&mut app, KeyCode::Char('1'));
+    assert!(!press(&mut app, KeyCode::Char('5')).contains(&Effect::LoadArch));
+    // A model file that stopped parsing is reported.
+    press(&mut app, KeyCode::Char('1'));
+    app.update(Msg::ModelLoaded(Err("bad toml".to_owned())));
+    assert!(app.arch.load_error.is_some());
 }
 
 #[test]
 fn the_model_file_changing_reads_the_architecture_again() {
     let mut app = app(false);
     let effects = app.update(Msg::Changed([Change::Arch].into()));
-    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
+    assert!(effects.contains(&Effect::LoadModel), "{effects:?}");
     let (_t, a) = analysis(Some(MODEL));
     app.update(Msg::ArchLoaded(Ok(a)));
     // Code changing matters to the Arch tab only while it is on screen.
@@ -573,24 +594,24 @@ fn the_model_file_changing_reads_the_architecture_again() {
 #[test]
 fn a_change_check_is_kept_for_its_explanation() {
     let mut app = app(false);
-    app.arch.pending_checks.extend([7, 8]);
+    app.guardrails.pending_checks.extend([7, 8]);
     app.update(Msg::ChangeChecked {
         key: 7,
         guard: Some(Box::new(Guard::default())),
     });
-    assert!(app.arch.guards[&7].is_some());
+    assert!(app.guardrails.guards[&7].is_some());
     app.update(Msg::ChangeChecked {
         key: 8,
         guard: None,
     });
-    assert!(app.arch.guards[&8].is_none());
+    assert!(app.guardrails.guards[&8].is_none());
     // A check nobody asked for (or asked for against an older model).
     app.update(Msg::ChangeChecked {
         key: 9,
         guard: Some(Box::new(Guard::default())),
     });
-    assert!(!app.arch.guards.contains_key(&9));
-    app.arch.pending_checks.insert(10);
+    assert!(!app.guardrails.guards.contains_key(&9));
+    app.guardrails.pending_checks.insert(10);
     let (_t, a) = analysis(Some(MODEL));
     app.update(Msg::ArchLoaded(Ok(a)));
     app.update(Msg::ChangeChecked {
@@ -598,7 +619,7 @@ fn a_change_check_is_kept_for_its_explanation() {
         guard: None,
     });
     assert!(
-        !app.arch.guards.contains_key(&10),
+        !app.guardrails.guards.contains_key(&10),
         "the model changed meanwhile"
     );
     assert!(matches!(app.views.last(), None | Some(View::Detail(_))));
@@ -623,14 +644,17 @@ fn components_know_their_branches_and_recent_commits() {
     app.hotspots.window = crate::hotspots::Window::Week;
     old.time = app.now - 7 * 24 * 60 * 60 - 1;
     app.feed.commits = vec![c, old];
+    app.refresh_activity();
     assert_eq!(app.component_activity("app"), 1);
     app.hotspots.window = crate::hotspots::Window::All;
+    app.refresh_activity();
     assert_eq!(app.component_activity("app"), 2);
     app.hotspots.window = crate::hotspots::Window::Week;
+    app.refresh_activity();
     assert_eq!(app.component_activity("jobs"), 0);
     assert_eq!(app.component_activity("nope"), 0);
-    assert_eq!(app.component_branches("app"), Vec::<String>::new());
-    assert_eq!(app.component_branches("nope"), Vec::<String>::new());
+    assert_eq!(app.component_branches("app"), [] as [String; 0]);
+    assert_eq!(app.component_branches("nope"), [] as [String; 0]);
 }
 
 #[test]
@@ -685,7 +709,7 @@ fn badges_asked_for_against_an_older_model_are_dropped() {
         badge: Some(badge),
     }]));
     assert!(
-        app.arch.badges.is_empty(),
+        app.guardrails.badges.is_empty(),
         "worked out against the old model"
     );
     assert!(

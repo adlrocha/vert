@@ -527,9 +527,10 @@ impl<'m> Checker<'m> {
         files: &[FileDiff],
         sides: &dyn Sides,
     ) -> (CheckReport, StructuralDelta) {
-        // The files the whole-repository walk reads, nothing else. A
-        // deleted file is gone from the walk, so `ignore_paths` alone
-        // judges it: its removed items are still reported.
+        // The files the whole-repository walk reads, nothing else. A file
+        // the checkout doesn't hold (deleted, or added by a branch or
+        // commit that isn't checked out) can't be asked about, so
+        // `ignore_paths` alone judges it.
         let walk = walk(repo.root(), &self.matcher);
         let walked: BTreeSet<&String> = walk.files.iter().collect();
         // A changed file behind a link or an unreadable directory goes
@@ -547,10 +548,15 @@ impl<'m> Checker<'m> {
         let files: Vec<FileDiff> = files
             .iter()
             .filter(|f| {
-                if f.stat.status == FileStatus::Deleted {
-                    !self.matcher.is_ignored(&f.stat.path)
+                let path = &f.stat.path;
+                if walked.contains(path) {
+                    true
+                } else if f.stat.status == FileStatus::Deleted
+                    || std::fs::symlink_metadata(repo.root().join(path)).is_err()
+                {
+                    !self.matcher.is_ignored(path)
                 } else {
-                    walked.contains(&f.stat.path)
+                    false
                 }
             })
             .cloned()

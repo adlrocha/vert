@@ -10,6 +10,7 @@ mod explain;
 mod feed;
 mod fix;
 mod hotspots;
+mod pane;
 mod prompt;
 mod search;
 
@@ -51,7 +52,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             draw_crumbs(frame, tabs, &[app.tab.title(), &v.entry.short, "Explain"]);
             let asking = app.explain.question_asked(v.key);
             let fixes = app.explain.concern_fixes(v.key);
-            let guard = app.arch.guards.get(&v.key).and_then(|g| g.as_deref());
+            let guard = app.guardrails.guards.get(&v.key).and_then(|g| g.as_deref());
             explain::draw(frame, body, v, (asking, fixes, guard), app.now, app.tick);
             explain::EXPLAIN_HINTS
         }
@@ -714,11 +715,12 @@ fn badge_spans(badge: Option<crate::arch::guard::Badge>) -> Vec<Span<'static>> {
         .map(crate::arch::guard::Badge::parts)
         .unwrap_or_default()
         .into_iter()
-        .map(|(mark, n)| {
-            let colour = match mark {
-                '⊘' => theme::REMOVED,
-                '△' => theme::WARN,
-                _ => theme::INFO,
+        .map(|(count, n)| {
+            use crate::arch::guard::Count;
+            let (mark, colour) = match count {
+                Count::Violations => ('⊘', theme::REMOVED),
+                Count::Drift => ('△', theme::WARN),
+                Count::Api => ('◇', theme::INFO),
             };
             Span::styled(format!("{mark}{n} "), Style::default().fg(colour))
         })
@@ -2700,7 +2702,7 @@ summary = "Only 16 colours"
     fn feed_rows_carry_architecture_badges() {
         let (_t, mut app) = real_app();
         let id = app.feed.commits[0].id.clone();
-        app.arch.badges.insert(
+        app.guardrails.badges.insert(
             id,
             crate::arch::guard::Badge {
                 violations: 2,
@@ -2735,7 +2737,9 @@ summary = "Only 16 colours"
             ..crate::arch::guard::Guard::default()
         };
         // While the agent works, vert's own check shows at once.
-        app.arch.guards.insert(key, Some(Box::new(guard.clone())));
+        app.guardrails
+            .guards
+            .insert(key, Some(Box::new(guard.clone())));
         let s = screen(&mut app, 140, 30);
         assert!(s.contains("Shape and guardrails, checked by vert"), "{s}");
         assert!(s.contains("src/main.rs:1 pure-app"), "{s}");

@@ -109,7 +109,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
         .map(|(i, e)| {
             let width = usize::from(inner.width);
             let fresh = app.feed.fresh.contains(&e.id);
-            let badge = app.arch.badges.get(&e.id).copied();
+            let badge = app.guardrails.badges.get(&e.id).copied();
             highlight(
                 row(e, columns, (i == selected, fresh, badge), width, app.now),
                 i == selected,

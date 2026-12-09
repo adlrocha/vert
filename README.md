@@ -181,7 +181,7 @@ Press `?` inside vert for all keys. The essentials:
 | File      | `j` `k` move the cursor · `n` `N` changes · `←` `→` sideways · `e` edit at the cursor · `v` select from the cursor, `v` again ends (`esc` clears) · `a` ask · `A` answers again · `f` fix (`a` `A` `f` when opened from a diff) |
 | Answers   | `j` `k` move between code pointers · `⏎` go to the code · `J` `K` scroll · `a` ask more · `esc` back |
 | Explain   | `tab` switch pane · `j` `k` move · `⏎` go to the code · `J` `K` scroll · `a` ask a question · `r` explain again · `space` mark a concern or guardrail · `f` fix the marked ones (else the selected one) · `c` last fix |
-| Arch      | `h` `l` (or `←` `→`) outline/detail · `j` `k` move · `⏎` open the file · `J` `K` scroll · `a` ask about the architecture · `g` have the agent describe it (without a committed model) · `r` read the code again · `w` write `.vert/arch.toml` · `f` fix the selected violation |
+| Arch      | `h` `l` (or `←` `→`) outline/detail · `j` `k` move · `⏎` into the detail, then open the file · `J` `K` scroll · `a` ask about the architecture · `g` have the agent describe it (without a committed model; with one, the top) · `r` read the code again · `w` write `.vert/arch.toml` · `f` fix the selected violation |
 | Fix, Ask  | type the feedback or question · `⏎` send · `esc` cancel · `ctrl-w`/`ctrl-u` delete |
 | Agent     | `←` `→` choose the agent · type the model · `⏎` use · `esc` cancel |
 | Search    | type to search · `tab` files/text · `ctrl-w`/`ctrl-u` delete · `ctrl-e` edit |

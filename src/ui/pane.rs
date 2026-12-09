@@ -1,0 +1,259 @@
+//! The pieces every detail pane is built from: the [`Detail`] line
+//! builder with its cursor stops, and diagram drawing. The explanation, its
+//! answers and the Arch tab all use them, so none depends on another.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::{marker, truncate, width, wrap};
+use crate::explain::question::Question;
+use crate::explain::{Change, Diagram, Ref, tree};
+use crate::theme;
+
+/// Accumulates the right pane's lines. Every line starts with a one-column
+/// selection marker.
+pub(super) struct Detail {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) targets: Vec<usize>,
+    selected: Option<usize>,
+    width: usize,
+}
+
+impl Detail {
+    /// An empty pane `pane_width` columns wide, with code pointer
+    /// `selected` highlighted.
+    pub(super) fn new(pane_width: usize, selected: Option<usize>) -> Self {
+        Self {
+            lines: Vec::new(),
+            targets: Vec::new(),
+            selected,
+            width: pane_width.saturating_sub(2).max(8),
+        }
+    }
+
+    pub(super) fn push(&mut self, spans: Vec<Span<'static>>) {
+        let mut line = vec![Span::raw(" ")];
+        line.extend(spans);
+        self.lines.push(Line::from(line));
+    }
+
+    pub(super) fn blank(&mut self) {
+        self.lines.push(Line::raw(""));
+    }
+
+    pub(super) fn heading(&mut self, text: &str) {
+        self.push(vec![Span::styled(text.to_owned(), theme::accent_bold())]);
+    }
+
+    pub(super) fn text(&mut self, text: &str, style: Style) {
+        for l in wrap(text, self.width) {
+            self.push(vec![Span::styled(l, style)]);
+        }
+    }
+
+    /// Wrapped text after a marker, continuation lines indented to match.
+    pub(super) fn prefixed(&mut self, mark: &str, style: Style, text: &str) {
+        let indent = width(mark);
+        for (i, l) in wrap(text, self.width.saturating_sub(indent).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if i == 0 {
+                Span::styled(mark.to_owned(), style)
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            self.push(vec![lead, Span::styled(l, theme::text())]);
+        }
+    }
+
+    /// Wrapped text in `style`, every line indented by `indent` columns.
+    pub(super) fn indented(&mut self, indent: usize, text: &str, style: Style) {
+        for l in wrap(text, self.width.saturating_sub(indent).max(1)) {
+            self.push(vec![Span::raw(" ".repeat(indent)), Span::styled(l, style)]);
+        }
+    }
+
+    /// Marks the next line as the code pointer with the next target index,
+    /// returning whether it is the selected one.
+    pub(super) fn target(&mut self) -> bool {
+        let index = self.targets.len();
+        self.targets.push(self.lines.len());
+        self.selected == Some(index)
+    }
+
+    /// Starts the last pushed line with the selection marker.
+    pub(super) fn mark_last(&mut self) {
+        self.mark_at(self.lines.len().saturating_sub(1));
+    }
+
+    /// Starts line `row` with the selection marker.
+    pub(super) fn mark_at(&mut self, row: usize) {
+        if let Some(line) = self.lines.get_mut(row)
+            && let Some(first) = line.spans.first_mut()
+        {
+            *first = marker(true);
+        }
+    }
+
+    /// What was asked, and where in the change, when asked from the diff.
+    pub(super) fn asked(&mut self, question: &str, place: Option<&str>) {
+        self.prefixed("Q ", Style::default().fg(theme::INFO), question);
+        if let Some(place) = place {
+            self.indented(2, &format!("about {place}"), theme::muted());
+        }
+    }
+
+    /// A question, its answer and the code the answer points at.
+    pub(super) fn question(&mut self, q: &Question) {
+        self.asked(&q.question, q.about.as_deref());
+        self.answer(q);
+    }
+
+    /// An answer and the code it points at, under its question.
+    pub(super) fn answer(&mut self, q: &Question) {
+        self.blank();
+        for (n, paragraph) in q.answer.split("\n\n").enumerate() {
+            if n > 0 {
+                self.blank();
+            }
+            self.text(paragraph, theme::text());
+        }
+        if !q.refs.is_empty() {
+            self.blank();
+            self.heading("Code");
+        }
+        for r in &q.refs {
+            self.reference(r);
+        }
+    }
+
+    /// A place in a file the cursor can stop at: its path and line, and
+    /// what is there.
+    pub(super) fn place(&mut self, path: &str, line: usize, label: &str, style: Style) {
+        let selected = self.target();
+        let at = format!("{path}:{line}");
+        let at_w = width(&at);
+        let label = truncate(label, self.width.saturating_sub(at_w + 4));
+        let at_style = if selected {
+            theme::accent_bold()
+        } else {
+            theme::bold()
+        };
+        self.push(vec![
+            Span::styled("› ", theme::accent()),
+            Span::styled(truncate(&at, self.width.saturating_sub(2)), at_style),
+            Span::styled(format!("  {label}"), style),
+        ]);
+        if selected {
+            self.mark_last();
+        }
+    }
+
+    pub(super) fn reference(&mut self, r: &Ref) {
+        let selected = self.target();
+        let path_w = width(&r.path);
+        let label = truncate(&r.label, self.width.saturating_sub(path_w + 4));
+        let style = if selected {
+            theme::accent_bold()
+        } else {
+            theme::bold()
+        };
+        self.push(vec![
+            Span::styled("› ", theme::accent()),
+            Span::styled(truncate(&r.path, self.width.saturating_sub(2)), style),
+            Span::styled(format!("  {label}"), theme::muted()),
+        ]);
+        if selected {
+            self.mark_last();
+        }
+    }
+}
+
+/// The marker and colour of a node or arrow, by how the change affects it.
+pub(super) fn change_style(change: Change) -> (&'static str, Style) {
+    match change {
+        Change::Added => ("+", Style::default().fg(theme::ADDED)),
+        Change::Changed => ("~", Style::default().fg(theme::WARN)),
+        Change::Removed => (
+            "−",
+            Style::default()
+                .fg(theme::REMOVED)
+                .add_modifier(Modifier::CROSSED_OUT),
+        ),
+        Change::Same => ("", theme::muted()),
+    }
+}
+
+/// The legend under a diagram: what each mark means, then `↺`.
+pub(super) fn legend(out: &mut Detail, marks: &[(Change, &str)]) {
+    let legend: Vec<Span<'static>> = marks
+        .iter()
+        .flat_map(|(c, word)| {
+            let (mark, style) = change_style(*c);
+            [
+                Span::styled(
+                    mark.to_owned(),
+                    style.remove_modifier(Modifier::CROSSED_OUT),
+                ),
+                Span::styled(format!(" {word}   "), theme::muted()),
+            ]
+        })
+        .chain([Span::styled("↺ drawn above", theme::muted())])
+        .collect();
+    out.push(legend);
+}
+
+/// The rows of a diagram, as a tree of arrows (see [`tree::layout`]).
+pub(super) fn diagram_rows(out: &mut Detail, d: &Diagram) {
+    for row in tree::layout(d) {
+        let node = &d.nodes[row.node];
+        let arrow = row.edge.map(|i| &d.edges[i]);
+        let (_, arrow_style) = change_style(arrow.map_or(Change::Same, |a| a.change));
+        let (mark, style) = change_style(node.change);
+        if row.chained {
+            // The only arrow out of the node above runs straight down.
+            let label = arrow.map_or("", |a| a.label.as_str());
+            let text = truncate(label, out.width.saturating_sub(width(&row.prefix) + 3));
+            out.push(vec![
+                Span::styled(row.prefix.clone(), theme::muted()),
+                Span::styled("↓", arrow_style),
+                Span::styled(format!("  {text}"), arrow_style),
+            ]);
+        }
+        let target = crate::app::row_pointer(d, &row).is_some();
+        let selected = target && out.target();
+        let mut spans = Vec::new();
+        // The tree lines stay muted; the arrow head takes the arrow's colour.
+        let (stem, head) = row
+            .prefix
+            .strip_suffix("▶ ")
+            .map_or((row.prefix.as_str(), ""), |s| (s, "▶ "));
+        spans.push(Span::styled(stem.to_owned(), theme::muted()));
+        spans.push(Span::styled(head.to_owned(), arrow_style));
+        let label_style = match (node.change, selected) {
+            (_, true) => theme::accent_bold(),
+            (Change::Same, false) => theme::text(),
+            (_, false) => style.add_modifier(Modifier::BOLD),
+        };
+        spans.push(Span::styled(node.label.clone(), label_style));
+        if !mark.is_empty() {
+            spans.push(Span::styled(format!(" {mark}"), style));
+        }
+        if row.repeat {
+            spans.push(Span::styled(" ↺", theme::muted()));
+        }
+        if let Some(a) = arrow.filter(|a| !a.label.is_empty() && !row.chained) {
+            spans.push(Span::styled(format!("  {}", a.label), arrow_style));
+        }
+        let used: usize = spans.iter().map(|s| width(&s.content)).sum();
+        if used > out.width {
+            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            spans = vec![Span::styled(truncate(&text, out.width), label_style)];
+        }
+        out.push(spans);
+        if selected {
+            out.mark_last();
+        }
+    }
+}

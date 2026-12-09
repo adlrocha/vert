@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::explain::{Detail, diagram_rows, legend};
+use super::pane::{Detail, diagram_rows, legend};
 use super::{
     Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, width, wrap,
 };
@@ -25,11 +25,11 @@ use crate::theme;
 pub const ARCH_HINTS: Hints = &[
     ("h/l", "pane"),
     ("j/k", "move"),
-    ("⏎", "open"),
+    ("⏎", "detail / open"),
     ("J/K", "scroll"),
     ("a", "ask"),
     ("r", "rescan"),
-    ("g", "describe"),
+    ("g", "top / describe"),
     ("w", "write .vert/arch.toml"),
     ("f", "fix"),
 ];

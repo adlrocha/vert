@@ -27,6 +27,7 @@ owns = ["run", "Context"]
 paths = ["src/explain/**"]
 role = "Explanations and questions by the user's own coding agent: prompts, agent runs, answer validation and caching"
 owns = ["Explainer", "Explanation"]
+allow_components = ["arch", "ast", "git", "support"]
 
 [components.fix]
 paths = ["src/fix.rs"]

@@ -44,6 +44,17 @@ pub struct Badge {
     pub api: usize,
 }
 
+/// What one number of a [`Badge`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// Boundary violations.
+    Violations,
+    /// Drift.
+    Drift,
+    /// Public API changes.
+    Api,
+}
+
 impl Badge {
     /// Whether there is nothing to show.
     #[must_use]
@@ -51,19 +62,24 @@ impl Badge {
         self.violations == 0 && self.drift == 0 && self.api == 0
     }
 
-    /// The badge as text: `⊘1 △2 ◇3`, leaving out the zeros.
+    /// Its non-zero counts, each with what it counts, in display order;
+    /// how each looks is the UI's to decide.
     ///
     /// ```
-    /// use vert::arch::guard::Badge;
+    /// use vert::arch::guard::{Badge, Count};
     /// let b = Badge { violations: 1, drift: 0, api: 3 };
-    /// assert_eq!(b.parts(), vec![('⊘', 1), ('◇', 3)]);
+    /// assert_eq!(b.parts(), vec![(Count::Violations, 1), (Count::Api, 3)]);
     /// ```
     #[must_use]
-    pub fn parts(self) -> Vec<(char, usize)> {
-        [('⊘', self.violations), ('△', self.drift), ('◇', self.api)]
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .collect()
+    pub fn parts(self) -> Vec<(Count, usize)> {
+        [
+            (Count::Violations, self.violations),
+            (Count::Drift, self.drift),
+            (Count::Api, self.api),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect()
     }
 }
 

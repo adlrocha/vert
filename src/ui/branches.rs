@@ -122,7 +122,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Hints {
             let width = usize::from(inner.width);
             let badge = r
                 .changes()
-                .and_then(|e| app.arch.badges.get(&e.id).copied());
+                .and_then(|e| app.guardrails.badges.get(&e.id).copied());
             highlight(
                 row(
                     r,

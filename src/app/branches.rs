@@ -415,7 +415,7 @@ impl App {
         self.branches.start = Some(start);
         let mut effects = self.enter_branches();
         // `vert pr`/`vert branch` skip `open_tab`: the model is read here.
-        effects.extend(self.request_arch());
+        effects.extend(self.refresh_arch());
         effects
     }
 
@@ -555,6 +555,7 @@ impl App {
                 self.branches.loaded = true;
                 self.branches.error = None;
                 self.branches.reselect(selected.as_deref());
+                self.refresh_activity();
                 effects.extend(self.refresh_open_detail());
                 effects.extend(self.reload_files(true));
                 // Branch tips that moved get new badges.
@@ -1595,7 +1596,7 @@ mod tests {
         assert_eq!(app.tab, Tab::Branches);
         assert_eq!(
             effects,
-            [Effect::LoadBranches, Effect::LoadPulls, Effect::LoadArch],
+            [Effect::LoadBranches, Effect::LoadPulls, Effect::LoadModel],
             "the model is read on this path too"
         );
         (app, effects)
@@ -1727,7 +1728,7 @@ mod tests {
         let mut offline = app(false);
         assert_eq!(
             offline.update(Msg::Start(Start::Pull(3))),
-            [Effect::LoadBranches, Effect::LoadArch]
+            [Effect::LoadBranches, Effect::LoadModel]
         );
         assert_eq!(
             diffs(&offline.update(Msg::Branches(Ok(the_list())))),

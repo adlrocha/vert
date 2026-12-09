@@ -101,7 +101,7 @@ fn opens_on_the_branches_tab() {
     let (mut app, effects) = App::new(info(), 1, 1000, 0, false);
     assert_eq!(app.tab, Tab::Branches);
     assert_eq!(effects, [Effect::LoadCommits, Effect::LoadWorktree]);
-    assert_eq!(app.open_tab(), [Effect::LoadBranches, Effect::LoadArch]);
+    assert_eq!(app.open_tab(), [Effect::LoadBranches, Effect::LoadModel]);
     app.tab = Tab::Feed;
     assert_eq!(app.open_tab(), [], "the feed is already loading");
 }

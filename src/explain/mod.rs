@@ -5,7 +5,7 @@
 //! numbered, and asks for one JSON object back: the intent, a reading order of
 //! steps, an optional diagram, and the concerns worth a human look. Every claim
 //! points at hunks. [`Explanation::validate`] keeps only the pointers that name
-//! real hunks and lists the hunks no step or diagram node covers, which is
+//! real hunks and lists the hunks no behaviour, step or diagram node covers, which is
 //! where a reviewer should look first.
 //!
 //! The answer leads with what a reviewer needs for confidence rather than
@@ -286,7 +286,7 @@ pub struct Explanation {
     pub diagram: Option<Diagram>,
     /// Things worth a human look.
     pub concerns: Vec<Note>,
-    /// Hunks no step or diagram node covers.
+    /// Hunks no behaviour, step or diagram node covers.
     pub unexplained: Vec<Ref>,
     /// Pointers the agent gave that name no hunk of this change.
     pub dropped: usize,

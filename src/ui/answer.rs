@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::explain::Detail;
+use super::pane::Detail;
 use super::prompt::{SEND, draw_prompt};
 use super::{Hints, clock, panel, spinner, truncate};
 use crate::app::{AnswerView, App};

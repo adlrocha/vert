@@ -87,7 +87,7 @@ fn run(config: &Config) -> Result<()> {
         config.update_check(),
     );
     app.set_refresh(config.refresh());
-    app.arch.max_checks = config.arch_max_checks();
+    app.guardrails.max_checks = config.arch_max_checks();
     let explainer = config.explainer(std::env::var_os("PATH").as_deref());
     app.set_explainer(&explainer);
     app.set_agents(config.setting(), config.has_command());
