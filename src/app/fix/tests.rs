@@ -1398,7 +1398,7 @@ fn guardrails_are_marked_and_fixed_like_concerns() {
     assert!(
         request
             .feedback
-            .starts_with("src/a.rs:2: This breaks the architecture rule `pure`"),
+            .starts_with("This breaks the architecture rule `pure`"),
         "{}",
         request.feedback
     );
@@ -1414,7 +1414,10 @@ fn guardrails_are_marked_and_fixed_like_concerns() {
     press(&mut app, KeyCode::Char('f'));
     let feedback = &draft(&app).request.feedback;
     assert!(feedback.contains("Unbounded"), "{feedback}");
-    assert!(feedback.contains("rule `pure`"), "{feedback}");
+    assert!(
+        feedback.contains("src/a.rs:2: This breaks the architecture rule `pure`"),
+        "{feedback}"
+    );
     assert!(
         feedback.contains("The change strains the invariant `strained`: One loop (a second loop). Make it hold again."),
         "{feedback}"

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::app::{Effect, Msg, UpdateStatus};
 use crate::arch::check::{Checker, Walk};
-use crate::explain::{Explainer, Grounding};
+use crate::explain::Explainer;
 use crate::fix::Fixer;
 use crate::git::Target;
 use crate::git::feed::Entry;
@@ -421,13 +421,20 @@ fn explain(
         .and_then(|ex| {
             let grounding = ground(ctx, (entry, files, model), ex.max_diff_bytes);
             ex.explain(
-                (entry, files, grounding.as_ref()),
+                (entry, files, grounding.as_deref()),
                 ctx.dir(entry.root.as_deref()),
                 fresh,
                 &ctx.agents,
             )
         });
     Msg::Explained { key, result }
+}
+
+/// The repository checked out at `dir`, and the root of that checkout.
+fn checkout(dir: &Path) -> Result<(git2::Repository, PathBuf), String> {
+    let repo = git::open(dir).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    Ok((repo, root))
 }
 
 /// What vert can work out about `entry`'s change, whose diff is `files`,
@@ -445,10 +452,9 @@ fn ground(
         Option<&crate::arch::model::ArchModel>,
     ),
     notes_budget: usize,
-) -> Option<Grounding> {
+) -> Option<String> {
     use crate::arch::guard;
-    let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
-    let root = git::workdir(&repo).ok()?;
+    let (_, root) = checkout(ctx.dir(entry.root.as_deref())).ok()?;
     // vert's own model, as the badges and guardrails use: a linked worktree
     // may have another one checked out.
     let read = match model {
@@ -456,12 +462,10 @@ fn ground(
         None => load_model(ctx).ok().flatten(),
     };
     let Some(model) = model.or(read.as_ref().map(|(m, _)| m.as_ref())) else {
-        let context = guard::notes_context(&root, notes_budget)?;
-        return Some(Grounding { context });
+        return guard::notes_context(&root, notes_budget);
     };
     let found = check_with(ctx, entry, files, model);
-    let context = guard::context(model, files, found.as_ref());
-    Some(Grounding { context })
+    Some(guard::context(model, files, found.as_ref()))
 }
 
 /// Checks `entry`'s change with `checker`, reading its sides from `repo`,
@@ -508,8 +512,7 @@ fn check_with(
     if matches!(entry.target, Target::PullRequest(_)) {
         return None;
     }
-    let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
-    let root = git::workdir(&repo).ok()?;
+    let (repo, root) = checkout(ctx.dir(entry.root.as_deref())).ok()?;
     let checker = Checker::new(model).ok()?;
     let walk = checker.walk(&root);
     check_change((&repo, &root, &walk), entry, files, &checker)
@@ -527,8 +530,7 @@ fn badges(
     let mut walks: HashMap<PathBuf, Walk> = HashMap::new();
     let mut badge = |e: &Entry| {
         let checker = checker.as_ref()?;
-        let repo = git::open(ctx.dir(e.root.as_deref())).ok()?;
-        let root = git::workdir(&repo).ok()?;
+        let (repo, root) = checkout(ctx.dir(e.root.as_deref())).ok()?;
         let files = git::diff::load(&repo, e.target).ok()?;
         let walk = walks
             .entry(root.clone())
@@ -554,8 +556,7 @@ fn export_arch(
     replace: bool,
 ) -> Result<String, String> {
     let path = crate::arch::MODEL_PATH;
-    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
-    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    let (_, root) = checkout(&ctx.workdir)?;
     if !replace && root.join(path).exists() {
         return Err(format!("{path} exists now; r on the Arch tab reads it"));
     }
@@ -566,8 +567,7 @@ fn export_arch(
 fn load_model(
     ctx: &Context,
 ) -> Result<Option<(Box<crate::arch::model::ArchModel>, crate::arch::Source)>, String> {
-    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
-    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    let (repo, root) = checkout(&ctx.workdir)?;
     crate::arch::load(&root, repo.commondir(), &ctx.arch)
         .map(|m| m.map(|(model, source)| (Box::new(model), source)))
         .map_err(|e| e.to_string())
@@ -575,8 +575,7 @@ fn load_model(
 
 /// Reads and checks the whole repository against its model.
 fn analyze(ctx: &Context) -> Result<crate::arch::Analysis, String> {
-    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
-    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    let (repo, root) = checkout(&ctx.workdir)?;
     crate::arch::analyze(&root, repo.commondir(), &ctx.arch)
 }
 
@@ -594,8 +593,7 @@ fn bootstrap(ctx: &Context) -> Result<crate::arch::Analysis, String> {
         .cache
         .as_ref()
         .ok_or_else(|| "vert has no cache directory to keep the model in".to_owned())?;
-    let repo = git::open(&ctx.workdir).map_err(|e| describe(&e))?;
-    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    let (repo, root) = checkout(&ctx.workdir)?;
     let model = bootstrap::Survey::of(&root, &ctx.arch)?.refine(explainer, &ctx.agents)?;
     store
         .put(&cache::fingerprint(repo.commondir()), &model.to_toml())
@@ -1517,12 +1515,8 @@ mod tests {
         );
         // Explaining grounds the agent in the touched part of the model.
         let grounding = ground(&c, (&wt, &files, None), 8 * 1024).expect("grounded");
-        assert!(grounding.context.contains("pure"), "{}", grounding.context);
-        assert!(
-            grounding.context.contains("What vert found"),
-            "{}",
-            grounding.context
-        );
+        assert!(grounding.contains("pure"), "{}", grounding);
+        assert!(grounding.contains("What vert found"), "{}", grounding);
         let Some(Msg::ArchLoaded(Ok(a))) = run(Effect::LoadArch, &c) else {
             panic!("loaded")
         };
@@ -1600,7 +1594,7 @@ mod tests {
         let repo = git::open(&linked).expect("open");
         let files = git::diff::load(&repo, wt.target).expect("diff");
         let grounding = ground(&ctx(&t), (&wt, &files, None), 8 * 1024).expect("grounded");
-        let context = &grounding.context;
+        let context = &grounding;
         assert!(context.contains("pure"), "{context}");
         assert!(!context.contains("theirs"), "{context}");
         // While vert's own file doesn't parse, the model the app holds is
@@ -1609,7 +1603,7 @@ mod tests {
         t.write(crate::arch::MODEL_PATH, "<<<<<<< HEAD\n");
         assert!(load_model(&ctx(&t)).is_err());
         let held = ground(&ctx(&t), (&wt, &files, Some(&*held)), 8 * 1024).expect("grounded");
-        assert_eq!(held.context, *context);
+        assert_eq!(held, *context);
     }
 
     #[test]
@@ -1626,7 +1620,7 @@ mod tests {
         );
         t.write("AGENTS.md", "Never touch the build.\n");
         let g = ground(&c, (&wt, &files, None), 8 * 1024).expect("notes");
-        assert!(g.context.contains("AGENTS.md") && g.context.contains("Never touch the build"));
+        assert!(g.contains("AGENTS.md") && g.contains("Never touch the build"));
     }
 
     #[test]

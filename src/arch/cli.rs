@@ -584,8 +584,9 @@ reason = "App stays pure"
         );
         let (ok, _) = vert(&t, &["check", "{repo}"]);
         let e = ok.expect_err("an invalid id");
-        assert!(e.contains('\u{1b}'), "the error quotes the id: {e:?}");
-        assert!(!sanitized(&format!("vert: {e}")).contains('\u{1b}'));
+        assert!(e.contains("`·[2Japp`"), "the error quotes the id: {e:?}");
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+        assert_eq!(sanitized("a\u{1b}[2J"), "a·[2J\n");
         assert_eq!(sanitized("a\nb"), "a\nb\n");
     }
 

@@ -163,12 +163,7 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
             path: Some(v.path.clone()),
             line: Some(v.line),
             hunk: None,
-            request: format!(
-                "{}:{}: {}",
-                v.path,
-                v.line,
-                crate::fix::violation_request(v)
-            ),
+            request: crate::fix::violation_request(v),
         });
     let invariants = e
         .invariant_checks
@@ -246,15 +241,12 @@ impl ExplainView {
 /// any, then the follow-up questions.
 #[must_use]
 pub fn items(e: &Explanation) -> Vec<Item> {
-    let blind = !e.unexplained.is_empty()
-        || !e.unaccounted_symbols.is_empty()
-        || !e.unaccounted_edges.is_empty();
     std::iter::once(Item::Overview)
         .chain(has_guardrails(e).then_some(Item::Guardrails))
         .chain((!e.behaviors.is_empty()).then_some(Item::Behaviors))
         .chain((0..e.steps.len()).map(Item::Step))
         .chain((!e.concerns.is_empty()).then_some(Item::Concerns))
-        .chain(blind.then_some(Item::Unexplained))
+        .chain((e.uncovered() > 0).then_some(Item::Unexplained))
         .chain((0..e.questions.len()).map(Item::Question))
         .collect()
 }

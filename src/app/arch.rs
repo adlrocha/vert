@@ -589,10 +589,14 @@ impl App {
             Ok(model) => {
                 self.arch.error = None;
                 let model = model.map(|(m, s)| (Arc::from(m), s));
-                self.adopt_model(self.guardrails.model_read, model)
+                let mut effects = self.adopt_model(self.guardrails.model_read, model);
+                if self.tab == Tab::Arch && self.arch_stale() && !self.arch.loading() {
+                    effects.extend(self.request_arch());
+                }
+                effects
             }
             Err(e) => {
-                self.arch.error = Some(e);
+                self.arch.error = Some(crate::highlight::sanitize(&e));
                 Vec::new()
             }
         };
@@ -607,16 +611,20 @@ impl App {
     /// asking the agent to describe it if it has no model.
     pub(super) fn enter_arch(&mut self) -> Vec<Effect> {
         self.tab = Tab::Arch;
-        // Unread, or read against a model that has changed since.
-        let stale = self.arch.analysis.as_ref().is_none_or(|a| {
-            let shown = (a.source != Source::Scan).then_some((&a.model, a.source));
-            shown != self.guardrails.model.as_ref().map(|(m, s)| (&**m, *s))
-        });
         // Code changed on another tab is read even behind a read under way.
-        if (stale && !self.arch.loading()) || self.arch.outdated {
+        if (self.arch_stale() && !self.arch.loading()) || self.arch.outdated {
             return self.request_arch();
         }
         self.auto_describe()
+    }
+
+    /// Whether the repository is unread, or was read against another model
+    /// than the one changes are checked against.
+    fn arch_stale(&self) -> bool {
+        self.arch.analysis.as_ref().is_none_or(|a| {
+            let shown = (a.source != Source::Scan).then_some((&a.model, a.source));
+            shown != self.guardrails.model.as_ref().map(|(m, s)| (&**m, *s))
+        })
     }
 
     /// Asks the agent to describe the architecture, once a run, when the
@@ -672,11 +680,23 @@ impl App {
                 // What the files alone suggest is no model to check against.
                 let model =
                     (a.source != Source::Scan).then(|| (Arc::new(a.model.clone()), a.source));
-                self.set_analysis(a);
-                self.adopt_model(self.guardrails.arch_read, model)
+                let read = self.guardrails.arch_read;
+                if read < self.guardrails.taken && model != self.guardrails.model {
+                    // The model changed while the repository was read: what
+                    // is on screen stays until it is read again.
+                    self.arch.outdated = !follow_up;
+                    if self.tab == Tab::Arch && !follow_up {
+                        self.request_arch()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.set_analysis(a);
+                    self.adopt_model(read, model)
+                }
             }
             Err(e) => {
-                self.arch.error = Some(e);
+                self.arch.error = Some(crate::highlight::sanitize(&e));
                 Vec::new()
             }
         };
@@ -968,12 +988,12 @@ impl App {
             .worktree
             .clone()
             .unwrap_or_else(Entry::uncommitted);
-        let place = Some(format!("{}:{}", v.path, v.line));
-        let excerpt = format!("{}:{}: {}\n", v.path, v.line, v.import);
+        // No diff to quote: the place and the request say it all.
+        let place = crate::fix::place(&v.path, u32::try_from(v.line).ok());
         self.start_draft(
             &entry,
-            place,
-            excerpt,
+            Some(place),
+            String::new(),
             crate::fix::violation_request(&v),
             None,
         );

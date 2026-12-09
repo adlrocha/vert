@@ -417,7 +417,8 @@ fn f_drafts_a_fix_of_the_violation_selected() {
         draft.request.feedback
     );
     assert!(draft.request.feedback.contains("std::fs"));
-    assert!(draft.request.excerpt.contains("src/app.rs:1: std::fs"));
+    assert_eq!(draft.request.excerpt, "", "there is no diff to quote");
+    assert!(draft.request.feedback.contains("must not use std::fs"));
     // Once it is fixed, the architecture is read again.
     app.fix.draft = None;
     let effects = app.update(Msg::Fixed {
@@ -670,7 +671,7 @@ fn an_older_read_of_the_model_landing_late_is_not_taken() {
         Source::Committed,
     )))));
     let generation = app.guardrails.generation;
-    app.update(Msg::ArchLoaded(Ok(a)));
+    let effects = app.update(Msg::ArchLoaded(Ok(a)));
     assert_eq!(
         app.guardrails.generation, generation,
         "the older read isn't taken"
@@ -679,10 +680,8 @@ fn an_older_read_of_the_model_landing_late_is_not_taken() {
         app.guardrails.model.as_ref().map(|(m, _)| &**m),
         Some(&newer)
     );
-    assert!(
-        app.arch.analysis.is_some(),
-        "the tab still shows what it read"
-    );
+    assert!(app.arch.analysis.is_none(), "nor shown");
+    assert_eq!(effects, [Effect::LoadArch], "it is read again instead");
 }
 
 #[test]
@@ -958,4 +957,48 @@ fn a_diff_without_a_check_says_why() {
     };
     assert_eq!(came(None), Err(Unchecked::Unavailable));
     assert_eq!(came(Some(Box::default())), Ok(Guard::default()));
+}
+
+#[test]
+fn a_read_older_than_the_model_never_replaces_the_screen() {
+    let (_s, scan) = analysis(None);
+    let (_c, described) = analysis(Some(MODEL));
+    let described = Box::new(Analysis {
+        source: Source::Cached,
+        ..*described
+    });
+    let cached = || Some((Box::new(described.model.clone()), Source::Cached));
+    let source = |app: &App| app.arch.analysis.as_ref().map(|a| a.source);
+    let started = || {
+        let mut app = app(true);
+        press(&mut app, KeyCode::Char('5'));
+        let effects = app.update(Msg::ArchLoaded(Ok(scan.clone())));
+        assert_eq!(effects, [Effect::BootstrapArch]);
+        // Read again while the agent describes it; the agent is first.
+        assert_eq!(press(&mut app, KeyCode::Char('r')), [Effect::LoadArch]);
+        app.update(Msg::ArchBootstrapped(Ok(described.clone())));
+        app
+    };
+    // The model is read before the old scan lands: the scan is dropped.
+    let mut app = started();
+    app.update(Msg::ModelLoaded(Ok(cached())));
+    let effects = app.update(Msg::ArchLoaded(Ok(scan.clone())));
+    assert_eq!(effects, [Effect::LoadArch]);
+    assert_eq!(source(&app), Some(Source::Cached));
+    // Behind a read already asked for, none is added.
+    press(&mut app, KeyCode::Char('r'));
+    app.update(Msg::ModelLoaded(Ok(cached())));
+    app.update(Msg::ArchLoaded(Ok(described.clone())));
+    // On another tab, it is read when this one opens.
+    let mut app = started();
+    app.update(Msg::ModelLoaded(Ok(cached())));
+    press(&mut app, KeyCode::Char('1'));
+    assert_eq!(app.update(Msg::ArchLoaded(Ok(scan.clone()))), []);
+    assert_eq!(source(&app), Some(Source::Cached));
+    assert_eq!(press(&mut app, KeyCode::Char('5')), [Effect::LoadArch]);
+    // The old scan lands before the model is read: read again then.
+    let mut app = started();
+    app.update(Msg::ArchLoaded(Ok(scan.clone())));
+    let effects = app.update(Msg::ModelLoaded(Ok(cached())));
+    assert!(effects.contains(&Effect::LoadArch), "{effects:?}");
 }

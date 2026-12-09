@@ -576,6 +576,7 @@ pub fn from_agent(
     }
     rules(&raw, &names, repo, &mut model);
     settle(&mut model, repo, files);
+    let model = model.cleaned();
     model.validate().map_err(|e| e.to_string())?;
     Ok(model)
 }

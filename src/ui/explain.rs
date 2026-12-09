@@ -356,7 +356,7 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
             Style::default().fg(theme::WARN),
         ),
         Item::Unexplained => (
-            format!("? Unexplained {}", e.unexplained.len()),
+            format!("? Unexplained {}", e.uncovered()),
             Style::default().fg(theme::HIGHLIGHT),
         ),
         Item::Question(i) => (

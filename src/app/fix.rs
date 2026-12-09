@@ -449,6 +449,11 @@ impl App {
                 if !text.is_empty() {
                     text.push('\n');
                 }
+                // One request about many places: each names its own.
+                if let (Some(path), Some(line)) = (&g.path, g.line) {
+                    text.push_str(&place(path, u32::try_from(line).ok()));
+                    text.push_str(": ");
+                }
                 text.push_str(&g.request);
             }
             let keys = marked

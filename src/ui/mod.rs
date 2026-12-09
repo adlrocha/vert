@@ -2598,6 +2598,27 @@ summary = "Only 16 colours"
     }
 
     #[test]
+    fn escape_sequences_in_a_model_or_the_code_never_reach_the_terminal() {
+        let model = ARCH_MODEL.replace("pure-app", "pure\\u001b[2Japp");
+        assert_ne!(model, ARCH_MODEL);
+        let (_t, mut app) = arch_app(Some(&model), "use std::fs;\npub struct App;\n");
+        select_arch(&mut app, crate::app::ArchItem::Boundary(0));
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("pure·[2Japp"), "{s}");
+        // What the code holds, as an import or a file name, isn't the
+        // model's to clean.
+        let a = app.arch.analysis.as_mut().expect("analysis");
+        for v in &mut a.report.violations {
+            v.import = "std\u{1b}[2J".to_owned();
+            v.path = "src/\u{1b}]0;x\u{7}.rs".to_owned();
+        }
+        app.arch.error = Some("bad \u{1b}[2J".to_owned());
+        let s = screen(&mut app, 160, 30);
+        assert!(s.contains("std"), "{s}");
+        assert!(!s.contains(|c: char| c.is_control() && c != '\n'), "{s:?}");
+    }
+
+    #[test]
     fn the_arch_tab_renders_a_clean_model() {
         let (_t, mut app) = arch_app(Some(ARCH_MODEL), "pub struct App;\npub struct Gone;\n");
         let s = screen(&mut app, 160, 30);

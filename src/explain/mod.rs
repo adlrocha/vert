@@ -12,7 +12,7 @@
 //! a reading order: the behaviours the change alters (and the tests that
 //! check them), how it stands against the repository's invariants, and
 //! what it does to the system's shape. vert grounds it in what it worked
-//! out without the agent ([`Grounding`]): boundary violations come from
+//! out without the agent ([`Explanation::ground`]): boundary violations come from
 //! [`crate::arch`], and any public item or new dependency between
 //! components the answer never mentions is listed as unaccounted for.
 
@@ -264,15 +264,6 @@ pub struct InvariantCheck {
     pub refs: Vec<Ref>,
 }
 
-/// What vert worked out about a change without the agent, for its prompt
-/// and to check the answer against.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grounding {
-    /// The part of the architecture model the change touches, or the
-    /// repository's agent notes when it has no model, with the facts.
-    pub context: String,
-}
-
 /// An agent's explanation of a change, checked against the change's diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Explanation {
@@ -490,6 +481,13 @@ fn make_ref(file: &FileDiff, hunk: Option<usize>) -> Ref {
 }
 
 impl Explanation {
+    /// How many things the walkthrough leaves out: hunks, public items and
+    /// new dependencies.
+    #[must_use]
+    pub const fn uncovered(&self) -> usize {
+        self.unexplained.len() + self.unaccounted_symbols.len() + self.unaccounted_edges.len()
+    }
+
     /// Parses an agent's answer and checks it against `files`, the diff the
     /// agent was shown. Text around the JSON object (prose, code fences) is
     /// ignored.
@@ -934,7 +932,8 @@ impl Explainer {
             .label(agent::Access::ReadOnly, self.model.as_deref())
     }
 
-    /// Explains `entry`, whose diff is `files`, running the agent in `dir`
+    /// Explains `entry`, whose diff is `files` and whose place in the
+    /// architecture is `context` (see [`prompt`]), running the agent in `dir`
     /// and tracking it in `groups`. A cached answer is used unless `fresh`.
     ///
     /// # Errors
@@ -942,12 +941,11 @@ impl Explainer {
     /// cannot be used.
     pub fn explain(
         &self,
-        (entry, files, grounding): (&Entry, &[FileDiff], Option<&Grounding>),
+        (entry, files, context): (&Entry, &[FileDiff], Option<&str>),
         dir: &Path,
         fresh: bool,
         groups: &agent::Groups,
     ) -> Result<Answer, String> {
-        let context = grounding.map(|g| g.context.as_str());
         let prompt = prompt(entry, files, self.max_diff_bytes, context);
         let model = self.model.as_deref().unwrap_or_default();
         // The prompt leaves out hunk bodies past the budget, so the full
@@ -992,7 +990,8 @@ impl Explainer {
 /// Builds the prompt for `entry`, whose diff is `files`. Hunk bodies stop
 /// once the diff passes `max_diff_bytes`; their headers are still listed so
 /// the agent can refer to them and read the files itself. `context` is the
-/// architecture slice and facts of a [`Grounding`], if any.
+/// part of the architecture model the change touches with what vert found,
+/// or the repository's agent notes when it has no model, if any.
 #[must_use]
 pub fn prompt(
     entry: &Entry,
