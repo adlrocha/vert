@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{ArchModel, Matcher, ModelError};
+use super::model::{ArchModel, Matcher, ModelError, is_hidden_path};
 use crate::ast::{self, FileFacts, Language, Sides, StructuralDelta, Symbol};
 use crate::git::FileStatus;
 use crate::git::diff::FileDiff;
@@ -561,8 +561,7 @@ impl<'m> Checker<'m> {
                 } else if f.stat.status == FileStatus::Deleted
                     || std::fs::symlink_metadata(repo.root().join(path)).is_err()
                 {
-                    !path.split('/').any(|part| part.starts_with('.'))
-                        && !self.matcher.is_ignored(path)
+                    !is_hidden_path(path) && !self.matcher.is_ignored(path)
                 } else {
                     false
                 }
@@ -684,7 +683,13 @@ pub fn walk(root: &Path, matcher: &Matcher) -> Walk {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
     };
     let mut out = Walk::default();
-    for entry in ignore::WalkBuilder::new(root).build() {
+    // The rule for hidden files is vert's own, as a file that isn't checked
+    // out has to be judged by it too.
+    let files = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(is_hidden_path))
+        .build();
+    for entry in files {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -1067,7 +1072,10 @@ verified_by = ["src/app.rs", "src/missing.rs"]
     #[test]
     fn lists_repository_files_without_ignored_ones() {
         let t = crate::git::testutil::TestRepo::new();
-        t.write(".gitignore", "target/\n");
+        // Hidden files stay out even when .gitignore asks for one back.
+        t.write(".gitignore", "target/\n!.storybook\n");
+        t.write(".storybook/preview.ts", "");
+        t.write("src/.hidden.rs", "");
         t.write("src/a.rs", "");
         t.write("src/b.rs", "");
         t.write("target/x.rs", "");

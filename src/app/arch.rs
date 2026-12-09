@@ -174,9 +174,9 @@ pub struct GuardState {
     pub(super) checking: HashSet<(u64, u64)>,
     /// Most changes checked for badges in one pass.
     pub max_checks: usize,
-    /// Architecture checks of diffs, by [`crate::explain::diff_key`], with
-    /// the generation they were worked out for.
-    pub guards: HashMap<u64, (u64, Option<Box<Guard>>)>,
+    /// Architecture checks of diffs against [`GuardState::model`], by
+    /// [`crate::explain::diff_key`]; dropped when the model changes.
+    pub guards: HashMap<u64, Option<Box<Guard>>>,
 }
 
 /// Why a diff has no check to show.
@@ -211,10 +211,7 @@ impl GuardState {
     /// it has been worked out, `Some(None)` when it couldn't be.
     #[must_use]
     pub fn current(&self, key: u64) -> Option<Option<&Guard>> {
-        self.guards
-            .get(&key)
-            .filter(|(generation, _)| *generation == self.generation)
-            .map(|(_, g)| g.as_deref())
+        self.guards.get(&key).map(Option::as_deref)
     }
 
     /// The check of the diff `key` against the current model, or why there
@@ -843,7 +840,7 @@ impl App {
         if generation != self.guardrails.generation {
             return Vec::new();
         }
-        self.guardrails.guards.insert(key, (generation, guard));
+        self.guardrails.guards.insert(key, guard);
         self.ground_explanations(key);
         Vec::new()
     }

@@ -179,11 +179,6 @@ pub fn guard_marks(e: &Explanation) -> Vec<GuardMark> {
     violations.chain(invariants).collect()
 }
 
-/// Whether `e` has anything for *Guardrails*.
-fn has_guardrails(e: &Explanation) -> bool {
-    e.guard.is_some() || !e.invariant_checks.is_empty()
-}
-
 impl ExplainView {
     /// The explanation, once it has arrived.
     #[must_use]
@@ -235,14 +230,14 @@ impl ExplainView {
     }
 }
 
-/// The outline of `e`: the overview, the guardrails and behaviours when
-/// there are any, each step, then concerns and the blind spots (hunks,
+/// The outline of `e`: the overview, the guardrails (which say so when
+/// nothing was checked), the behaviours when there are any, each step, then concerns and the blind spots (hunks,
 /// public items and new dependencies nothing accounts for) when there are
 /// any, then the follow-up questions.
 #[must_use]
 pub fn items(e: &Explanation) -> Vec<Item> {
-    std::iter::once(Item::Overview)
-        .chain(has_guardrails(e).then_some(Item::Guardrails))
+    [Item::Overview, Item::Guardrails]
+        .into_iter()
         .chain((!e.behaviors.is_empty()).then_some(Item::Behaviors))
         .chain((0..e.steps.len()).map(Item::Step))
         .chain((!e.concerns.is_empty()).then_some(Item::Concerns))
@@ -866,8 +861,8 @@ impl App {
         self.ask(key, entry, &files, true)
     }
 
-    /// `space` on *Concerns*: marks the concern under the cursor to fix, or
-    /// unmarks it.
+    /// `space` on *Concerns* or *Guardrails*: marks the concern or guardrail
+    /// under the cursor to fix, or unmarks it.
     fn toggle_mark(&mut self) {
         let Some(View::Explain(v)) = self.views.last_mut() else {
             return;
@@ -1180,6 +1175,7 @@ mod tests {
             items(&e),
             [
                 Item::Overview,
+                Item::Guardrails,
                 Item::Step(0),
                 Item::Step(1),
                 Item::Concerns,
@@ -1215,7 +1211,16 @@ mod tests {
             unexplained: Vec::new(),
             ..e
         };
-        assert_eq!(items(&bare), [Item::Overview, Item::Step(0), Item::Step(1)]);
+        // The guardrails stay, to say why there are none.
+        assert_eq!(
+            items(&bare),
+            [
+                Item::Overview,
+                Item::Guardrails,
+                Item::Step(0),
+                Item::Step(1)
+            ]
+        );
         assert_eq!(targets(&bare, Item::Overview), [] as [&Ref; 0]);
     }
     use crossterm::event::{KeyEventKind, KeyEventState};
@@ -1584,6 +1589,8 @@ mod tests {
 
         // Step 1 points at src/a.rs hunk 2, then the whole of docs/x.md.
         press(&mut a, KeyCode::Char('j'));
+        assert_eq!(view(&a).item(), Some(Item::Guardrails));
+        press(&mut a, KeyCode::Char('j'));
         assert_eq!(view(&a).item(), Some(Item::Step(0)));
         press(&mut a, KeyCode::Tab);
         assert_eq!(view(&a).pane, Pane::Detail);
@@ -1745,6 +1752,7 @@ mod tests {
 
         // An item without code has nothing to select or open.
         press(&mut a, KeyCode::Char('g'));
+        press(&mut a, KeyCode::Char('j'));
         press(&mut a, KeyCode::Char('j'));
         press(&mut a, KeyCode::Char('j'));
         assert_eq!(view(&a).item(), Some(Item::Step(1)));

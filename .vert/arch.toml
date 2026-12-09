@@ -17,11 +17,13 @@ allow_components = ["arch", "entry", "explain", "fix", "git", "github", "search"
 paths = ["src/ui/**", "src/theme.rs"]
 role = "Read-only ratatui rendering of App state, in the terminal's 16 ANSI colours"
 owns = ["draw"]
+allow_components = ["app", "arch", "explain", "git", "github", "search", "support"]
 
 [components.jobs]
 paths = ["src/jobs.rs"]
 role = "The I/O behind every Effect, run on worker threads and answered with a Msg"
 owns = ["run", "Context"]
+allow_components = ["app", "arch", "entry", "explain", "fix", "git", "github", "search", "support"]
 
 [components.explain]
 paths = ["src/explain/**"]
@@ -43,6 +45,7 @@ allow_components = ["ast", "support"]
 [components.github]
 paths = ["src/github.rs"]
 role = "origin detection, tokens, open pull requests and their diffs"
+allow_components = []
 
 [components.arch]
 paths = ["src/arch/**"]
@@ -60,18 +63,22 @@ allow_components = ["git"]
 paths = ["src/config.rs"]
 role = "Command-line options and subcommands"
 owns = ["Config"]
+allow_components = ["app", "arch", "explain", "fix", "github", "jobs", "support"]
 
 [components.watch]
 paths = ["src/watch.rs"]
 role = "File watching, ignoring reads and .gitignored paths"
+allow_components = ["arch", "git"]
 
 [components.search]
 paths = ["src/search.rs"]
 role = "Fuzzy file names and content search"
+allow_components = []
 
 [components.support]
 paths = ["src/labels.rs", "src/hotspots.rs", "src/highlight.rs", "src/age.rs", "src/editor.rs"]
 role = "Small pure helpers: labels, hotspots, syntax highlighting, ages, and the editor command"
+allow_components = ["git"]
 
 [components.build]
 paths = ["build.rs"]

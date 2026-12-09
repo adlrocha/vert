@@ -1840,6 +1840,12 @@ mod render_tests {
         assert!(s.contains("▌"), "{s}");
         press(&mut app, KeyCode::Tab);
 
+        // Without a model, the guardrails say so.
+        press(&mut app, KeyCode::Char('j'));
+        let s = screen(&mut app, 140, 30);
+        assert!(s.contains("○ Guardrails"), "{s}");
+        assert!(s.contains("there is no architecture model"), "{s}");
+
         press(&mut app, KeyCode::Char('j'));
         let s = screen(&mut app, 140, 30);
         assert!(s.contains("Step 1 of 2"), "{s}");
@@ -2012,7 +2018,7 @@ mod render_tests {
                     false,
                 ),
                 pos: crate::app::ListPos {
-                    selected: 1,
+                    selected: 2,
                     ..crate::app::ListPos::default()
                 },
                 pane: crate::app::Pane::Detail,
@@ -2838,10 +2844,9 @@ summary = "Only 16 colours"
         };
         // While the agent works, vert's own check shows at once.
         app.guardrails.model = Some((std::sync::Arc::default(), crate::arch::Source::Committed));
-        app.guardrails.guards.insert(
-            key,
-            (app.guardrails.generation, Some(Box::new(guard.clone()))),
-        );
+        app.guardrails
+            .guards
+            .insert(key, Some(Box::new(guard.clone())));
         let s = screen(&mut app, 140, 30);
         assert!(s.contains("Shape and guardrails, checked by vert"), "{s}");
         assert!(s.contains("src/main.rs:1 pure-app"), "{s}");

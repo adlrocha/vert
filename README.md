@@ -272,7 +272,8 @@ model, if one is set, in `VERT_EXPLAIN_MODEL`.
   agent's judgement of the change against each invariant (✓ holds,
   △ tension, ⊘ violated). vert's findings come from the code, not the
   agent, and with a model (`.vert/arch.toml` or a cached one) they are
-  shown while the agent is still working;
+  shown while the agent is still working. When vert didn't check the
+  change, this says why;
 - behaviours: what the program does differently, before and after, with
   the tests the agent says check it, or *no test checks it*;
 - the steps, in the order to read them;

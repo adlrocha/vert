@@ -88,6 +88,18 @@ pub fn is_test_path(path: &str) -> bool {
     TESTS.as_ref().is_some_and(|set| set.is_match(path))
 }
 
+/// Whether `path` is hidden: it, or a directory on it, starts with a dot.
+/// No check reads such a file.
+///
+/// ```
+/// assert!(vert::arch::model::is_hidden_path(".storybook/preview.ts"));
+/// assert!(!vert::arch::model::is_hidden_path("src/app.rs"));
+/// ```
+#[must_use]
+pub fn is_hidden_path(path: &str) -> bool {
+    path.split('/').any(|part| part.starts_with('.'))
+}
+
 /// Test code, which boundaries skip unless they set `include_tests`.
 pub const TEST_PATHS: [&str; 7] = [
     "tests/**",

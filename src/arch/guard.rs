@@ -180,8 +180,7 @@ fn new_edges(
     edges.into_values().collect()
 }
 
-/// The components `guard` says the change touched: those of the files it
-/// changed and of its API changes.
+/// The components of `model` the changed `files` belong to.
 #[must_use]
 pub fn touched(model: &ArchModel, files: &[FileDiff]) -> BTreeSet<String> {
     let Ok(matcher) = super::model::Matcher::new(model) else {

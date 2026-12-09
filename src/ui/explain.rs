@@ -38,7 +38,7 @@ pub const EXPLAIN_HINTS: Hints = &[
     ("esc", "back"),
 ];
 
-/// What the concerns pane shows beside each concern: whether it is marked
+/// What the panes show beside each concern and guardrail: whether it is marked
 /// to fix, and how a fix asked for it went.
 #[derive(Debug, Clone, Copy)]
 pub struct ConcernMarks<'a> {
@@ -57,7 +57,7 @@ type Fixes<'a> = Option<&'a BTreeMap<String, ConcernFix>>;
 /// Draws the explain view.
 ///
 /// `asking` is since when the agent has been answering a follow-up question,
-/// and `fixes` how the fixes asked for its concerns went.
+/// and `fixes` how the fixes asked for its concerns and guardrails went.
 /// `guard` is vert's own architecture check of the change, shown while
 /// the agent works too, or why there is none.
 pub fn draw(
