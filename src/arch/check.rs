@@ -561,12 +561,27 @@ impl<'m> Checker<'m> {
                 unread.push(path);
             }
         }
+        // An old side that isn't text (a deleted Latin-1 file, say) hides
+        // the items the change removed: unread too.
+        for f in files.iter().filter(|f| f.stat.status != FileStatus::Added) {
+            let old = f.stat.old_path.as_deref().unwrap_or(&f.stat.path);
+            if Language::of(old).is_some()
+                && sides.knows_old()
+                && !unread.iter().any(|u| u == old)
+                && sides.before(old).is_none()
+            {
+                unread.push(old.to_owned());
+            }
+        }
         let mut report = self.check(repo, &touched, false);
         report.unread(unread.clone());
-        // Each new side is parsed once, here; an unread file has no delta.
+        // Each new side is parsed once, here; an unread side has no delta.
         let read: Vec<FileDiff> = files
             .into_iter()
-            .filter(|f| !unread.contains(&f.stat.path))
+            .filter(|f| {
+                let old = f.stat.old_path.as_ref().unwrap_or(&f.stat.path);
+                !unread.contains(&f.stat.path) && !unread.contains(old)
+            })
             .collect();
         let after = |path: &str| {
             touched
@@ -612,17 +627,6 @@ pub fn exported_names(facts: &FileFacts) -> impl Iterator<Item = String> + '_ {
         let last = s.name.rsplit(['.', ':']).next().unwrap_or_default();
         [s.name.clone(), last.to_owned()]
     })
-}
-
-/// The files of the repository at `root`, as `/`-separated relative paths
-/// in name order: `.gitignore`d and hidden files, and files `matcher`
-/// ignores (`ignore_paths`), left out, and at most `max` of those vert
-/// reads (Rust, TypeScript, JavaScript and Go); other files are listed but
-/// don't count. Returns the files and how many it reads were left out past
-/// `max`.
-#[must_use]
-pub fn list_files(root: &Path, max: usize, matcher: &Matcher) -> (Vec<String>, usize) {
-    cap(walk(root, matcher).files, max)
 }
 
 /// `files` with at most `max` of those vert reads, and how many of those
@@ -742,7 +746,7 @@ mod tests {
         for f in ["vendor/a.go", "vendor/b.go", "x.d.ts", "main.go"] {
             std::fs::write(dir.path().join(f), "x").expect("write");
         }
-        let (files, skipped) = list_files(dir.path(), 1, &default_matcher());
+        let (files, skipped) = cap(walk(dir.path(), &default_matcher()).files, 1);
         assert_eq!((files, skipped), (vec!["main.go".to_owned()], 0));
     }
 
@@ -752,7 +756,7 @@ mod tests {
         for f in ["a.json", "b.rs", "c.json", "d.go", "e.ts", "f.md"] {
             std::fs::write(dir.path().join(f), "x").expect("write");
         }
-        let (files, skipped) = list_files(dir.path(), 2, &default_matcher());
+        let (files, skipped) = cap(walk(dir.path(), &default_matcher()).files, 2);
         assert_eq!(files, ["a.json", "b.rs", "c.json", "d.go", "f.md"]);
         assert_eq!(skipped, 1);
         let mut report = CheckReport::default();
@@ -1042,10 +1046,10 @@ verified_by = ["src/app.rs", "src/missing.rs"]
         t.write("src/a.rs", "");
         t.write("src/b.rs", "");
         t.write("target/x.rs", "");
-        let (files, skipped) = list_files(t.path(), 10, &default_matcher());
+        let (files, skipped) = cap(walk(t.path(), &default_matcher()).files, 10);
         assert_eq!(files, ["src/a.rs", "src/b.rs"]);
         assert_eq!(skipped, 0);
-        let (one, skipped) = list_files(t.path(), 1, &default_matcher());
+        let (one, skipped) = cap(walk(t.path(), &default_matcher()).files, 1);
         assert_eq!((one.len(), skipped), (1, 1));
     }
 }

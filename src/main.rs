@@ -1,8 +1,9 @@
 //! vert: a terminal UI to understand what your agents are building.
 //!
 //! This binary is thin glue: terminal setup, the input thread, the event
-//! loop and the external editor. State lives in [`vert::app`] and I/O in
-//! [`vert::jobs`].
+//! loop and the external editor, plus handing `vert check` and `vert arch`
+//! to [`vert::arch::cli::run`] before any of that. State lives in
+//! [`vert::app`] and I/O in [`vert::jobs`].
 
 use std::path::Path;
 use std::process::ExitCode;

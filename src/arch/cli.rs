@@ -655,6 +655,21 @@ reason = "App stays pure"
     }
 
     #[test]
+    fn a_deleted_file_vert_cannot_read_fails_strict() {
+        let t = rust_repo();
+        std::fs::write(
+            t.path().join("src/legacy.rs"),
+            b"// caf\xe9\npub fn old() {}\n",
+        )
+        .expect("write");
+        t.commit("legacy");
+        std::fs::remove_file(t.path().join("src/legacy.rs")).expect("rm");
+        let (ok, text) = vert(&t, &["check", "{repo}", "--working", "--strict"]);
+        assert_eq!(ok, Ok(false), "{text}");
+        assert!(text.contains("(first: src/legacy.rs)"), "{text}");
+    }
+
+    #[test]
     fn a_change_reads_only_what_the_whole_repository_check_reads() {
         let t = rust_repo();
         t.write(".gitignore", "generated.rs\n");
