@@ -20,15 +20,18 @@ const PROMPT_VERSION: &str = "vert-arch-ask-1";
 
 const INSTRUCTIONS: &str = "You are helping a person understand the architecture of the repository in the current directory. Below is its architecture model (components with the paths they are made of, flows, boundaries, invariants and decisions) and what a mechanical check of the code against it found. You may read files to answer. Do not modify anything.\n\nAnswer the question in plain prose, in a few short paragraphs, naming files as repository-relative paths. Say so when the code and the model disagree.";
 
-/// Most bytes of the model sent with a question.
-const MAX_MODEL_BYTES: usize = 64 * 1024;
-
-/// The prompt for `question` about `model`, given what `report` found.
+/// The prompt for `question` about `model`, given what `report` found,
+/// with at most `max_model_bytes` of the model.
 #[must_use]
-pub fn prompt(model: &ArchModel, report: &CheckReport, question: &str) -> String {
+pub fn prompt(
+    model: &ArchModel,
+    report: &CheckReport,
+    question: &str,
+    max_model_bytes: usize,
+) -> String {
     let mut out = format!("{PROMPT_VERSION}\n\n{INSTRUCTIONS}\n\n# Architecture model\n\n");
     let toml = model.to_toml();
-    out.push_str(super::guard::cut(&toml, MAX_MODEL_BYTES));
+    out.push_str(super::cut_at(&toml, max_model_bytes));
     let _ = write!(
         out,
         "\n\n# What the check found\n\n{} boundary violations, {} drift items.\n",
@@ -58,7 +61,7 @@ pub fn ask(
     question: &str,
     groups: &agent::Groups,
 ) -> Result<String, String> {
-    let prompt = prompt(model, report, question);
+    let prompt = prompt(model, report, question, explainer.max_diff_bytes);
     let key = fingerprint([
         &explainer.agent.key(),
         explainer.model.as_deref().unwrap_or_default(),
@@ -119,11 +122,14 @@ mod tests {
             }],
             ..CheckReport::default()
         };
-        let p = prompt(&ArchModel::default(), &report, "  Why? ");
+        let p = prompt(&ArchModel::default(), &report, "  Why? ", 64 * 1024);
         assert!(p.starts_with(PROMPT_VERSION));
         assert!(p.contains("version = 1"));
         assert!(p.contains("- app depends on ui (2 imports)"));
         assert!(p.ends_with("# Question\n\nWhy?\n"));
+        // The budget is the agent's, not a constant of its own.
+        let tight = prompt(&ArchModel::default(), &report, "Why?", 4);
+        assert!(!tight.contains("version = 1"), "{tight}");
     }
 
     #[test]

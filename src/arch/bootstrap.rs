@@ -249,23 +249,11 @@ pub fn prompt(
         if left == 0 {
             break;
         }
-        let cut = cut_at(text, left);
+        let cut = super::cut_at(text, left);
         left -= cut.len();
         let _ = write!(out, "\n# {name}\n\n{cut}\n");
     }
     out
-}
-
-/// At most `max` bytes of `text`, cut at a character boundary.
-fn cut_at(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// The documents an agent reads first, from the repository: README and
@@ -879,7 +867,7 @@ mod tests {
         );
         let none = prompt(&ArchModel::default(), &[], &CheckReport::default(), &[], 0);
         assert!(none.contains("(none found)"));
-        assert_eq!(cut_at("héllo", 2), "h");
+        assert_eq!(crate::arch::cut_at("héllo", 2), "h");
     }
 
     #[test]

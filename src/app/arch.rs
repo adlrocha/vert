@@ -804,7 +804,7 @@ impl App {
                 }
             });
         let Some(v) = violation else {
-            self.notice = Some("Select a boundary violation to fix (tab to its list)".to_owned());
+            self.notice = Some("Select a boundary violation to fix (l for its list)".to_owned());
             return;
         };
         let entry = self

@@ -9,17 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use super::check::{CheckReport, Checker, EdgeFact};
+use super::check::{CheckReport, Checker, EdgeFact, SAMPLES};
 use super::model::ArchModel;
 use crate::ast::{self, Sides, StructuralDelta};
 use crate::git::diff::FileDiff;
-
-/// Most bytes of `AGENTS.md` or `CLAUDE.md` a prompt carries when the
-/// repository has no model.
-pub const NOTES_BYTES: usize = 8 * 1024;
-
-/// Most samples kept per new edge.
-const SAMPLES: usize = 3;
 
 /// What a change does to the architecture.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -293,21 +286,8 @@ pub fn notes(root: &Path, max: usize) -> Option<(String, String)> {
     ["AGENTS.md", "CLAUDE.md"].into_iter().find_map(|name| {
         let text = std::fs::read_to_string(root.join(name)).ok()?;
         let text = text.trim();
-        (!text.is_empty()).then(|| (name.to_owned(), cut(text, max).to_owned()))
+        (!text.is_empty()).then(|| (name.to_owned(), super::cut_at(text, max).to_owned()))
     })
-}
-
-/// `text` cut to at most `max` bytes, on a character boundary.
-#[must_use]
-pub(crate) fn cut(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// `text` on one line.

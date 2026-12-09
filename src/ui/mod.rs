@@ -377,6 +377,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Arch",
         &[
+            ("h l J K", "outline / detail · scroll"),
             ("a g r", "ask / describe (no model) / rescan"),
             ("w f", "write .vert/arch.toml / fix"),
         ],

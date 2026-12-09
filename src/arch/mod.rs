@@ -143,6 +143,24 @@ pub struct Analysis {
     pub files: Vec<(String, FileFacts)>,
 }
 
+/// `text` cut to at most `max` bytes, on a character boundary.
+///
+/// ```
+/// assert_eq!(vert::arch::cut_at("héllo", 2), "h");
+/// assert_eq!(vert::arch::cut_at("hi", 9), "hi");
+/// ```
+#[must_use]
+pub fn cut_at(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// What [`read_repo`] read of a repository.
 #[derive(Debug, Clone, Default)]
 pub struct RepoFiles {

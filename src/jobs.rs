@@ -418,7 +418,7 @@ fn explain(
         .as_ref()
         .ok_or_else(|| "explanations are unavailable".to_owned())
         .and_then(|ex| {
-            let grounding = ground(ctx, entry, files);
+            let grounding = ground(ctx, entry, files, ex.max_diff_bytes);
             ex.explain(
                 (entry, files, grounding.as_ref()),
                 ctx.dir(entry.root.as_deref()),
@@ -433,12 +433,17 @@ fn explain(
 /// without an agent: the part of the architecture model it touches and
 /// its check against it, or the repository's agent notes when there is no
 /// model. `None` when there is neither, or the checkout can't be read.
-fn ground(ctx: &Context, entry: &Entry, files: &[git::diff::FileDiff]) -> Option<Grounding> {
+fn ground(
+    ctx: &Context,
+    entry: &Entry,
+    files: &[git::diff::FileDiff],
+    notes_budget: usize,
+) -> Option<Grounding> {
     use crate::arch::guard;
     let repo = git::open(ctx.dir(entry.root.as_deref())).ok()?;
     let root = git::workdir(&repo).ok()?;
     let Ok(Some((model, _))) = crate::arch::load(&root, repo.commondir(), &ctx.arch) else {
-        return guard::notes(&root, guard::NOTES_BYTES).map(|(name, text)| Grounding {
+        return guard::notes(&root, notes_budget).map(|(name, text)| Grounding {
             context: format!(
                 "The repository has no architecture model. Its agent notes ({name}) say:\n\n{text}"
             ),
@@ -1460,7 +1465,7 @@ mod tests {
             }]
         );
         // Explaining grounds the agent in the touched part of the model.
-        let grounding = ground(&c, &wt, &files).expect("grounded");
+        let grounding = ground(&c, &wt, &files, 8 * 1024).expect("grounded");
         assert!(grounding.context.contains("pure"), "{}", grounding.context);
         assert!(
             grounding.context.contains("What vert found"),
@@ -1501,9 +1506,12 @@ mod tests {
             .expect("worktree")
             .expect("dirty");
         let files = git::diff::load(&t.repo, wt.target).expect("diff");
-        assert!(ground(&c, &wt, &files).is_none(), "no model, no notes");
+        assert!(
+            ground(&c, &wt, &files, 8 * 1024).is_none(),
+            "no model, no notes"
+        );
         t.write("AGENTS.md", "Never touch the build.\n");
-        let g = ground(&c, &wt, &files).expect("notes");
+        let g = ground(&c, &wt, &files, 8 * 1024).expect("notes");
         assert!(g.context.contains("AGENTS.md") && g.context.contains("Never touch the build"));
         assert!(g.guard.is_none());
         let Some(Msg::ChangeChecked { guard: None, .. }) = run(

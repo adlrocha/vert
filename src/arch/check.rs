@@ -138,7 +138,7 @@ pub struct EdgeFact {
 }
 
 /// Most sample files kept per edge.
-const SAMPLES: usize = 3;
+pub(super) const SAMPLES: usize = 3;
 
 /// What a check found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
