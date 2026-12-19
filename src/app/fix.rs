@@ -1,7 +1,8 @@
 //! Fixes: `f` in a diff or an explanation asks the coding agent to act on a
 //! piece of feedback, in the checkout of the line of work under review.
 //!
-//! The feedback is typed (or taken from an explanation's concern) in a
+//! The feedback is typed (or taken from an explanation's concern or
+//! guardrail) in a
 //! small prompt. Sending it runs the agent in the background; an open diff
 //! of the checkout's uncommitted changes shows its edits as they are made.
 //! When it is done its edits are committed on the checkout's branch (or left
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{App, Effect, Item, View, concern_at, delete_word};
+use super::{App, Effect, GuardMark, Item, View, concern_at, delete_word, guard_marks};
 use crate::explain::Note;
 use crate::fix::{Done, Fixer, Request, excerpt, place};
 use crate::git::Target;
@@ -28,8 +29,10 @@ use crate::git::feed::Entry;
 use crate::git::short_id;
 use crate::highlight::sanitize;
 
-/// The concerns of one explained diff a fix is about: the diff's key and
-/// each concern's [`concern_key`].
+/// What a fix of one explained diff is about: the diff's key, and the key of
+/// each concern ([`concern_key`]) or guardrail ([`super::violation_key`],
+/// [`super::invariant_key`]). Marks and the status of fixes use these keys
+/// too; the three kinds never collide.
 pub type Concerns = (u64, Vec<String>);
 
 /// What a concern's fix status is kept by: its text and the code it points
@@ -59,7 +62,7 @@ pub fn concern_key(note: &Note) -> String {
     })
 }
 
-/// How the fix asked for a concern went.
+/// How the fix asked for a concern or guardrail went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConcernFix {
     /// The agent is working on it, since this Unix time.
@@ -345,7 +348,7 @@ impl App {
     /// Starts writing feedback on `entry` about `place`, showing `excerpt`,
     /// prefilled with `text`, unless fixes are unavailable or `entry` has no
     /// checkout to fix.
-    fn start_draft(
+    pub(super) fn start_draft(
         &mut self,
         entry: &Entry,
         place: Option<String>,
@@ -429,14 +432,60 @@ impl App {
                 .filter(|n| v.marked.contains(&concern_key(n)))
                 .collect()
         });
-        if !marked.is_empty() {
-            let (text, excerpt) = crate::fix::concerns_request(&marked, &v.files);
-            let keys = marked.iter().map(|n| concern_key(n)).collect();
+        // And the marked guardrails: violations and strained invariants.
+        let guards: Vec<GuardMark> = v.explanation().map_or_else(Vec::new, |e| {
+            guard_marks(e)
+                .into_iter()
+                .filter(|m| v.marked.contains(&m.key))
+                .collect()
+        });
+        if !marked.is_empty() || !guards.is_empty() {
+            let (mut text, excerpt) = if marked.is_empty() {
+                (String::new(), String::new())
+            } else {
+                crate::fix::concerns_request(&marked, &v.files)
+            };
+            for g in &guards {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                // One request about many places: each names its own.
+                if let (Some(path), Some(line)) = (&g.path, g.line) {
+                    text.push_str(&place(path, u32::try_from(line).ok()));
+                    text.push_str(": ");
+                }
+                text.push_str(&g.request);
+            }
+            let keys = marked
+                .iter()
+                .map(|n| concern_key(n))
+                .chain(guards.iter().map(|g| g.key.clone()))
+                .collect();
             let concerns = Some((v.key, keys));
             self.start_draft(&entry, None, excerpt, text, concerns);
             return Vec::new();
         }
         let stop = v.stop();
+        // A guardrail under the cursor: a fix of it, where it is.
+        if let Some(mark) = stop
+            .and_then(|s| s.guard)
+            .and_then(|i| guard_marks(v.explanation()?).into_iter().nth(i))
+        {
+            let file = mark
+                .path
+                .as_deref()
+                .and_then(|p| v.files.iter().find(|f| f.stat.path == p))
+                .cloned();
+            let line = mark.line.and_then(|l| u32::try_from(l).ok());
+            let concerns = Some((v.key, vec![mark.key.clone()]));
+            self.draft_fix(
+                &entry,
+                (file.as_ref(), mark.hunk, line),
+                mark.request,
+                concerns,
+            );
+            return Vec::new();
+        }
         let target = stop.and_then(|s| s.pointer).cloned();
         let concern = match (v.item(), v.explanation()) {
             (Some(Item::Concerns), Some(e)) => concern_at(e, v.target),

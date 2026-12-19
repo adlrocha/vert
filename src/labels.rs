@@ -2,6 +2,25 @@
 
 use thiserror::Error;
 
+/// `n` of `noun`: `"1 file"`, `"3 files"`, `"2 boundaries"`.
+///
+/// ```
+/// use vert::labels::plural;
+/// assert_eq!(plural(1, "file"), "1 file");
+/// assert_eq!(plural(2, "boundary"), "2 boundaries");
+/// assert_eq!(plural(0, "day"), "0 days");
+/// ```
+#[must_use]
+pub fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        return format!("{n} {noun}");
+    }
+    match noun.strip_suffix('y') {
+        Some(stem) if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => format!("{n} {stem}ies"),
+        _ => format!("{n} {noun}s"),
+    }
+}
+
 /// How big a change is, by number of lines added plus removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Size {

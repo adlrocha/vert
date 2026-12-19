@@ -157,7 +157,9 @@ pub struct Config {
     /// KiB of diff sent to the agent in full: to explain, later hunks are
     /// listed by header only; to fix, the excerpt stops at a line. Either
     /// way the agent reads the rest itself. A follow-up question also
-    /// replays the explanation and the newest earlier answers up to this.
+    /// replays the explanation and the newest earlier answers up to this, a question on the Arch tab sends the
+    /// architecture model up to this, and without a model an explanation
+    /// sends the agent notes (AGENTS.md or CLAUDE.md) up to this.
     #[arg(long, global = true, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..), env = "VERT_EXPLAIN_MAX_DIFF_KB")]
     pub explain_max_diff_kb: u32,
 
@@ -170,6 +172,12 @@ pub struct Config {
     /// (`vert check`, `vert arch`); the rest are left out.
     #[arg(long, global = true, default_value_t = 20_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub arch_max_files: u32,
+
+    /// How many of the newest commits get architecture badges (⊘ △ ◇ ?),
+    /// and the most changes (uncommitted work, branches, those commits)
+    /// checked against the model in one pass.
+    #[arg(long, global = true, default_value_t = crate::app::DEFAULT_ARCH_CHECKS, value_parser = clap::value_parser!(u32).range(1..))]
+    pub arch_max_checks: u32,
 }
 
 /// A line of work to open on start, with the diff already showing.
@@ -527,6 +535,12 @@ impl Config {
         }
     }
 
+    /// The architecture badge cap as a `usize`.
+    #[must_use]
+    pub fn arch_max_checks(&self) -> usize {
+        usize::try_from(self.arch_max_checks).unwrap_or(usize::MAX)
+    }
+
     /// Search-result cap as a `usize`.
     #[must_use]
     pub fn search_limit(&self) -> usize {
@@ -660,6 +674,9 @@ mod tests {
 
         let pr = Config::parse_from(["vert", "pr", "12"]);
         assert_eq!(pr.start(), Ok(Some(Start::Pull(12))));
+        // Every option works after the subcommand, the badge cap too.
+        let capped = Config::parse_from(["vert", "pr", "12", "--arch-max-checks", "5"]);
+        assert_eq!(capped.arch_max_checks, 5);
         assert_eq!(pr.repo_path(), Path::new("."));
         // Options and the repository path work after the subcommand too.
         let pr = Config::parse_from(["vert", "pr", "12", "../app", "--limit", "7"]);

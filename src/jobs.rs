@@ -3,12 +3,14 @@
 //! Each job is a plain blocking function so it can run on a worker thread in
 //! the binary and be tested directly here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::app::{Effect, Msg, UpdateStatus};
+use crate::arch::check::{Checker, Walk};
 use crate::explain::Explainer;
 use crate::fix::Fixer;
 use crate::git::Target;
@@ -109,6 +111,8 @@ pub struct Context {
     pub fix: Option<Fixer>,
     /// The coding agents running now, stopped when vert exits.
     pub agents: crate::explain::agent::Groups,
+    /// How to look at the repository's architecture.
+    pub arch: crate::arch::Settings,
 }
 
 impl Context {
@@ -266,25 +270,7 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::Quit | Effect::Edit { .. } | Effect::SetAgent(_) => return None,
         // The update check may have nothing to say; every other effect answers.
         Effect::CheckUpdate => return check_update(ctx),
-        Effect::LoadCommits => {
-            // Loads are serialised by the app, so this lock is uncontended.
-            let mut cache = ctx
-                .commit_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            Msg::Commits(
-                open()
-                    .and_then(|repo| {
-                        git::feed::load_commits_cached(
-                            &repo,
-                            ctx.commit_limit,
-                            &ctx.labeler,
-                            &mut cache,
-                        )
-                    })
-                    .map_err(|e| describe(&e)),
-            )
-        }
+        Effect::LoadCommits => Msg::Commits(load_commits(ctx)),
         Effect::LoadWorktree => Msg::Worktree(
             open()
                 .and_then(|repo| git::feed::load_worktree(&repo, &ctx.labeler, age::now()))
@@ -312,8 +298,38 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
             entry,
             files,
             fresh,
-        } => explain(ctx, key, &entry, &files, fresh),
+            model,
+        } => explain(ctx, key, (&entry, &files, model.as_deref()), fresh),
         Effect::Ask(asked) => ask(ctx, &asked),
+        Effect::CheckChange {
+            key,
+            entry,
+            files,
+            model,
+            generation,
+        } => Msg::ChangeChecked {
+            key,
+            generation,
+            guard: check_with(ctx, &entry, &files, &model).map(Box::new),
+        },
+        Effect::CheckEntries {
+            entries,
+            model,
+            generation,
+        } => Msg::EntriesChecked {
+            generation,
+            badges: badges(ctx, &entries, &model),
+        },
+        Effect::LoadArch => Msg::ArchLoaded(analyze(ctx).map(Box::new)),
+        Effect::LoadModel => Msg::ModelLoaded(load_model(ctx)),
+        Effect::BootstrapArch => Msg::ArchBootstrapped(bootstrap(ctx).map(Box::new)),
+        Effect::ExportArch { model, replace } => {
+            Msg::ArchExported(export_arch(ctx, &model, replace))
+        }
+        Effect::AskArch(asked) => Msg::ArchAnswered {
+            result: ask_arch(ctx, &asked),
+            asked,
+        },
         Effect::Fix { id, root, request } => fix(ctx, id, root.as_deref(), &request),
         Effect::Remove { worktree, branch } => {
             let (removed, error) = remove(
@@ -391,8 +407,11 @@ fn check_update(ctx: &Context) -> Option<Msg> {
 fn explain(
     ctx: &Context,
     key: u64,
-    entry: &Entry,
-    files: &[git::diff::FileDiff],
+    (entry, files, model): (
+        &Entry,
+        &[git::diff::FileDiff],
+        Option<&crate::arch::model::ArchModel>,
+    ),
     fresh: bool,
 ) -> Msg {
     let result = ctx
@@ -400,15 +419,201 @@ fn explain(
         .as_ref()
         .ok_or_else(|| "explanations are unavailable".to_owned())
         .and_then(|ex| {
+            let grounding = ground(ctx, (entry, files, model), ex.max_diff_bytes);
             ex.explain(
-                entry,
-                files,
+                (entry, files, grounding.as_deref()),
                 ctx.dir(entry.root.as_deref()),
                 fresh,
                 &ctx.agents,
             )
         });
     Msg::Explained { key, result }
+}
+
+/// The repository checked out at `dir`, and the root of that checkout.
+fn checkout(dir: &Path) -> Result<(git2::Repository, PathBuf), String> {
+    let repo = git::open(dir).map_err(|e| describe(&e))?;
+    let root = git::workdir(&repo).map_err(|e| describe(&e))?;
+    Ok((repo, root))
+}
+
+/// What vert can work out about `entry`'s change, whose diff is `files`,
+/// without an agent: the part of the architecture model it touches and
+/// its check against it, or the repository's agent notes when there is no
+/// model. `model` is the one the app holds, so the agent and the pane go by
+/// the same rules even while `.vert/arch.toml` doesn't parse; without it,
+/// the model is read here. `None` when there is neither, or the checkout
+/// can't be read.
+fn ground(
+    ctx: &Context,
+    (entry, files, model): (
+        &Entry,
+        &[git::diff::FileDiff],
+        Option<&crate::arch::model::ArchModel>,
+    ),
+    notes_budget: usize,
+) -> Option<String> {
+    use crate::arch::guard;
+    let (_, root) = checkout(ctx.dir(entry.root.as_deref())).ok()?;
+    // vert's own model, as the badges and guardrails use: a linked worktree
+    // may have another one checked out.
+    let read = match model {
+        Some(_) => None,
+        None => load_model(ctx).ok().flatten(),
+    };
+    let Some(model) = model.or(read.as_ref().map(|(m, _)| m.as_ref())) else {
+        return guard::notes_context(&root, notes_budget);
+    };
+    let found = check_with(ctx, entry, files, model);
+    Some(guard::context(model, files, found.as_ref()))
+}
+
+/// Checks `entry`'s change with `checker`, reading its sides from `repo`,
+/// checked out at `root`, which `walk` listed.
+fn check_change(
+    (repo, root, walk): (&git2::Repository, &Path, &Walk),
+    entry: &Entry,
+    files: &[git::diff::FileDiff],
+    checker: &Checker<'_>,
+) -> Option<crate::arch::guard::Guard> {
+    let versions = git::versions::Versions::of(repo, entry.target, Some(root)).ok()?;
+    Some(crate::arch::guard::check(
+        checker,
+        (root, walk),
+        files,
+        &versions,
+    ))
+}
+
+/// Reads the feed's commits, reusing what the last load worked out.
+fn load_commits(ctx: &Context) -> Result<Vec<Entry>, String> {
+    // Loads are serialised by the app, so this lock is uncontended.
+    let mut cache = ctx
+        .commit_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    git::open(&ctx.workdir)
+        .and_then(|repo| {
+            git::feed::load_commits_cached(&repo, ctx.commit_limit, &ctx.labeler, &mut cache)
+        })
+        .map_err(|e| describe(&e))
+}
+
+/// The check of `entry`'s change, whose diff is `files`, against `model`;
+/// `None` when its checkout can't be read. A pull request isn't checked,
+/// even with its branch checked out: the diff is GitHub's, and the files
+/// here may be at another commit or edited since.
+fn check_with(
+    ctx: &Context,
+    entry: &Entry,
+    files: &[git::diff::FileDiff],
+    model: &crate::arch::model::ArchModel,
+) -> Option<crate::arch::guard::Guard> {
+    if matches!(entry.target, Target::PullRequest(_)) {
+        return None;
+    }
+    let (repo, root) = checkout(ctx.dir(entry.root.as_deref())).ok()?;
+    let checker = Checker::new(model).ok()?;
+    let walk = checker.walk(&root);
+    check_change((&repo, &root, &walk), entry, files, &checker)
+}
+
+/// Badges for `entries`: each change's diff checked against `model`.
+/// Pull requests, and changes whose diff can't be read, get none. Each
+/// checkout is listed once, however many of its changes are checked.
+fn badges(
+    ctx: &Context,
+    entries: &[Entry],
+    model: &crate::arch::model::ArchModel,
+) -> Vec<crate::app::EntryBadge> {
+    let checker = Checker::new(model).ok();
+    let mut walks: HashMap<PathBuf, Walk> = HashMap::new();
+    let mut badge = |e: &Entry| {
+        let checker = checker.as_ref()?;
+        let (repo, root) = checkout(ctx.dir(e.root.as_deref())).ok()?;
+        let files = git::diff::load(&repo, e.target).ok()?;
+        let walk = walks
+            .entry(root.clone())
+            .or_insert_with(|| checker.walk(&root));
+        Some(check_change((&repo, &root, walk), e, &files, checker)?.badge())
+    };
+    entries
+        .iter()
+        .filter(|e| !matches!(e.target, Target::PullRequest(_)))
+        .map(|e| crate::app::EntryBadge {
+            id: e.id.clone(),
+            target: e.target,
+            badge: badge(e),
+        })
+        .collect()
+}
+
+/// Writes `model` to `.vert/arch.toml` and returns that path. A file
+/// already there is kept unless `replace`: the app may not have seen it.
+fn export_arch(
+    ctx: &Context,
+    model: &crate::arch::model::ArchModel,
+    replace: bool,
+) -> Result<String, String> {
+    let path = crate::arch::MODEL_PATH;
+    let (_, root) = checkout(&ctx.workdir)?;
+    if !replace && root.join(path).exists() {
+        return Err(format!("{path} exists now; r on the Arch tab reads it"));
+    }
+    crate::arch::write(&root, model).map(|_| path.to_owned())
+}
+
+/// Reads the architecture model alone, without the repository.
+fn load_model(
+    ctx: &Context,
+) -> Result<Option<(Box<crate::arch::model::ArchModel>, crate::arch::Source)>, String> {
+    let (repo, root) = checkout(&ctx.workdir)?;
+    crate::arch::load(&root, repo.commondir(), &ctx.arch)
+        .map(|m| m.map(|(model, source)| (Box::new(model), source)))
+        .map_err(|e| e.to_string())
+}
+
+/// Reads and checks the whole repository against its model.
+fn analyze(ctx: &Context) -> Result<crate::arch::Analysis, String> {
+    let (repo, root) = checkout(&ctx.workdir)?;
+    crate::arch::analyze(&root, repo.commondir(), &ctx.arch)
+}
+
+/// Asks the agent once, read-only, to describe the architecture, keeps
+/// its model in the cache, and reads the repository against it.
+fn bootstrap(ctx: &Context) -> Result<crate::arch::Analysis, String> {
+    use crate::arch::{bootstrap, cache};
+    let explainer = ctx
+        .explain
+        .as_ref()
+        .ok_or_else(|| "no agent is set up to describe the architecture".to_owned())?;
+    // Checked first: without a cache the agent's work would be lost.
+    let store = ctx
+        .arch
+        .cache
+        .as_ref()
+        .ok_or_else(|| "vert has no cache directory to keep the model in".to_owned())?;
+    let (repo, root) = checkout(&ctx.workdir)?;
+    let model = bootstrap::Survey::of(&root, &ctx.arch)?.refine(explainer, &ctx.agents)?;
+    store
+        .put(&cache::fingerprint(repo.commondir()), &model.to_toml())
+        .map_err(|e| format!("can't keep the model: {e}"))?;
+    crate::arch::analyze(&root, repo.commondir(), &ctx.arch)
+}
+
+/// Asks the agent a question about the architecture, in vert's checkout.
+fn ask_arch(ctx: &Context, asked: &crate::app::ArchQuestion) -> Result<String, String> {
+    let explainer = ctx
+        .explain
+        .as_ref()
+        .ok_or_else(|| "no agent is set up to answer".to_owned())?;
+    crate::arch::ask::ask(
+        explainer,
+        &ctx.workdir,
+        (&asked.model, &asked.report),
+        &asked.question,
+        &ctx.agents,
+    )
 }
 
 /// Asks the configured agent a follow-up question about a change it
@@ -568,6 +773,11 @@ mod tests {
             explain: None,
             fix: None,
             agents: crate::explain::agent::Groups::default(),
+            arch: crate::arch::Settings {
+                cache: None,
+                max_files: 1000,
+                depth: 1,
+            },
         }
     }
 
@@ -1200,6 +1410,378 @@ mod tests {
         assert!(run(Effect::CheckUpdate, &c).is_none());
     }
 
+    /// A crate with a model forbidding `std::fs` in `app`, and uncommitted
+    /// work that breaks it.
+    fn arch_repo() -> TestRepo {
+        let t = TestRepo::new();
+        t.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+        t.write("src/lib.rs", "mod app;\n");
+        t.write("src/app.rs", "pub struct App;\n");
+        t.write(
+            crate::arch::MODEL_PATH,
+            "version = 1\n[components.app]\npaths = [\"src/app.rs\"]\n[components.lib]\npaths = [\"src/lib.rs\"]\n[[boundaries]]\nid = \"pure\"\nfrom = \"app\"\nforbid_imports = [\"std::fs\"]\n",
+        );
+        t.commit("init");
+        t.write("src/app.rs", "use std::fs;\npub struct App;\n");
+        t
+    }
+
+    #[test]
+    fn the_model_is_read_alone() {
+        let t = arch_repo();
+        let Some(Msg::ModelLoaded(Ok(Some((_, crate::arch::Source::Committed))))) =
+            run(Effect::LoadModel, &ctx(&t))
+        else {
+            panic!("model")
+        };
+    }
+
+    #[test]
+    fn a_file_a_branch_adds_is_checked_though_the_checkout_lacks_it() {
+        let t = arch_repo();
+        let c = ctx(&t);
+        t.write("src/app.rs", "pub struct App;\n");
+        let base = t.commit("clean");
+        t.write("src/extra.rs", "pub fn extra() {}\n");
+        t.write(".storybook/preview.ts", "export const hidden = 1;\n");
+        let head = t.commit("extra");
+        // Not in the checkout: as on a branch without a worktree. The
+        // hidden one stays out, as it does when checked out.
+        std::fs::remove_file(t.path().join("src/extra.rs")).expect("rm");
+        std::fs::remove_dir_all(t.path().join(".storybook")).expect("rm");
+        let mut e = Entry::blank(Target::Range {
+            base: Some(base),
+            head,
+        });
+        e.id = "branch:extra".to_owned();
+        let [b] = badges_of(&c, &e).try_into().expect("one");
+        let badge = b.badge.expect("checked");
+        assert_eq!(
+            (badge.drift, badge.api),
+            (1, 1),
+            "unmapped and new: {badge:?}"
+        );
+    }
+
+    #[test]
+    fn a_branch_s_imports_resolve_against_its_own_files() {
+        let t = arch_repo();
+        let c = ctx(&t);
+        t.write(
+            crate::arch::MODEL_PATH,
+            "version = 1\n[components.app]\npaths = [\"src/app.rs\"]\n[components.lib]\npaths = [\"src/lib.rs\"]\n[components.jobs]\npaths = [\"src/jobs/**\"]\n[[boundaries]]\nid = \"pure\"\nfrom = \"app\"\nforbid_components = [\"jobs\"]\n",
+        );
+        t.write("src/app.rs", "pub struct App;\n");
+        let base = t.commit("clean");
+        t.write("src/lib.rs", "mod app;\nmod jobs;\n");
+        t.write("src/jobs/mod.rs", "pub fn run() {}\n");
+        t.write("src/app.rs", "use crate::jobs::run;\npub struct App;\n");
+        let head = t.commit("a forbidden module");
+        // The checkout is back at the base, without the module.
+        t.write("src/lib.rs", "mod app;\n");
+        t.write("src/app.rs", "pub struct App;\n");
+        std::fs::remove_dir_all(t.path().join("src/jobs")).expect("rm");
+        let mut e = Entry::blank(Target::Range {
+            base: Some(base),
+            head,
+        });
+        e.id = "branch:forbidden".to_owned();
+        let [b] = badges_of(&c, &e).try_into().expect("one");
+        assert_eq!(b.badge.expect("checked").violations, 1);
+    }
+
+    #[test]
+    fn checks_changes_and_the_repository_against_the_model() {
+        let t = arch_repo();
+        let c = ctx(&t);
+        let wt = git::feed::load_worktree(&t.repo, &c.labeler, 0)
+            .expect("worktree")
+            .expect("dirty");
+        let files = git::diff::load(&t.repo, wt.target).expect("diff");
+        let model = model_of(&c);
+        let Some(Msg::ChangeChecked {
+            key: 3,
+            generation: 5,
+            guard: Some(g),
+        }) = run(
+            Effect::CheckChange {
+                key: 3,
+                entry: Box::new(wt.clone()),
+                files: files.clone(),
+                model: std::sync::Arc::clone(&model),
+                generation: 5,
+            },
+            &c,
+        )
+        else {
+            panic!("checked")
+        };
+        assert_eq!(g.report.violations.len(), 1);
+        assert_eq!(g.report.violations[0].rule, "pure");
+        let Some(Msg::EntriesChecked {
+            generation: 5,
+            badges,
+        }) = run(
+            Effect::CheckEntries {
+                entries: vec![wt.clone()],
+                model: std::sync::Arc::clone(&model),
+                generation: 5,
+            },
+            &c,
+        )
+        else {
+            panic!("badges")
+        };
+        assert_eq!(
+            badges,
+            [crate::app::EntryBadge {
+                id: wt.id.clone(),
+                target: wt.target,
+                badge: Some(g.badge()),
+            }]
+        );
+        // Explaining grounds the agent in the touched part of the model.
+        let grounding = ground(&c, (&wt, &files, None), 8 * 1024).expect("grounded");
+        assert!(grounding.contains("pure"), "{}", grounding);
+        assert!(grounding.contains("What vert found"), "{}", grounding);
+        let Some(Msg::ArchLoaded(Ok(a))) = run(Effect::LoadArch, &c) else {
+            panic!("loaded")
+        };
+        assert_eq!(a.source, crate::arch::Source::Committed);
+        assert_eq!(a.report.violations.len(), 1);
+        // A pull request isn't checked, even with its branch checked out:
+        // what this checkout holds (the import above) isn't its doing.
+        let mut pr = wt;
+        pr.target = Target::PullRequest(1);
+        for root in [None, Some(t.path().to_owned())] {
+            pr.root = root;
+            let Some(Msg::ChangeChecked { guard: None, .. }) = run(
+                Effect::CheckChange {
+                    key: 4,
+                    entry: Box::new(pr.clone()),
+                    files: files.clone(),
+                    model: std::sync::Arc::clone(&model),
+                    generation: 5,
+                },
+                &c,
+            ) else {
+                panic!("unchecked")
+            };
+            assert_eq!(badges_of(&c, &pr), Vec::new());
+        }
+    }
+
+    fn badges_of(c: &Context, e: &Entry) -> Vec<crate::app::EntryBadge> {
+        badges(c, std::slice::from_ref(e), &model_of(c))
+    }
+
+    /// The model `c`'s repository has.
+    fn model_of(c: &Context) -> std::sync::Arc<crate::arch::model::ArchModel> {
+        let Ok(Some((model, _))) = load_model(c) else {
+            panic!("a model")
+        };
+        std::sync::Arc::from(model)
+    }
+
+    #[test]
+    fn a_badge_pass_checks_each_change_in_its_own_checkout() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // A file only the linked checkout has, and no component covers.
+        std::fs::write(linked.join("src/extra.rs"), "pub fn extra() {}\n").expect("write");
+        let mut here = Entry::blank(Target::WorkingTree);
+        here.id = "here".to_owned();
+        let mut there = Entry::blank(Target::WorkingTree);
+        there.id = "there".to_owned();
+        there.root = Some(linked);
+        let c = ctx(&t);
+        let found: Vec<_> = badges(&c, &[here.clone(), there, here], &model_of(&c))
+            .into_iter()
+            .map(|b| b.badge.map(|b| (b.violations, b.drift, b.api)))
+            .collect();
+        assert_eq!(found, [Some((1, 0, 0)), Some((0, 1, 1)), Some((1, 0, 0))]);
+    }
+
+    #[test]
+    fn a_changed_file_that_cannot_be_read_is_counted_on_the_badge() {
+        let t = arch_repo();
+        std::fs::write(
+            t.path().join("src/app.rs"),
+            b"// caf\xe9\npub struct App;\n",
+        )
+        .expect("write");
+        let [b] = badges_of(&ctx(&t), &Entry::blank(Target::WorkingTree))
+            .try_into()
+            .expect("one");
+        let badge = b.badge.expect("checked");
+        assert_eq!((badge.violations, badge.unread), (0, 1));
+    }
+
+    #[test]
+    fn a_change_is_checked_against_the_model_sent_not_its_checkout_s() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // Its own model forbids nothing of what its change does.
+        let own = linked.join(crate::arch::MODEL_PATH);
+        let text = std::fs::read_to_string(&own).expect("read");
+        std::fs::write(&own, text.replace("std::fs", "std::net")).expect("write");
+        std::fs::write(linked.join("src/app.rs"), "use std::fs;\npub struct App;\n")
+            .expect("write");
+        let mut there = Entry::blank(Target::WorkingTree);
+        there.root = Some(linked.clone());
+        let c = ctx(&t);
+        let model = model_of(&c);
+        let [b] = badges(&c, std::slice::from_ref(&there), &model)
+            .try_into()
+            .expect("one");
+        assert_eq!(b.badge.expect("checked").violations, 1);
+        let repo = git::open(&linked).expect("open");
+        let files = git::diff::load(&repo, there.target).expect("diff");
+        let guard = check_with(&c, &there, &files, &model).expect("checked");
+        assert_eq!(guard.report.violations.len(), 1);
+    }
+
+    #[test]
+    fn a_linked_worktree_s_change_is_explained_with_vert_s_own_model() {
+        let t = arch_repo();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linked = dir.path().join("linked");
+        t.repo.worktree("linked", &linked, None).expect("worktree");
+        // Its checkout has another rule than the one vert runs in.
+        let model = linked.join(crate::arch::MODEL_PATH);
+        let text = std::fs::read_to_string(&model).expect("read");
+        std::fs::write(&model, text.replace("\"pure\"", "\"theirs\"")).expect("write");
+        std::fs::write(linked.join("src/app.rs"), "use std::fs;\npub struct App;\n")
+            .expect("write");
+        let mut wt = Entry::blank(Target::WorkingTree);
+        wt.root = Some(linked.clone());
+        let repo = git::open(&linked).expect("open");
+        let files = git::diff::load(&repo, wt.target).expect("diff");
+        let grounding = ground(&ctx(&t), (&wt, &files, None), 8 * 1024).expect("grounded");
+        let context = &grounding;
+        assert!(context.contains("pure"), "{context}");
+        assert!(!context.contains("theirs"), "{context}");
+        // While vert's own file doesn't parse, the model the app holds is
+        // the one the agent is told about.
+        let held = model_of(&ctx(&t));
+        t.write(crate::arch::MODEL_PATH, "<<<<<<< HEAD\n");
+        assert!(load_model(&ctx(&t)).is_err());
+        let held = ground(&ctx(&t), (&wt, &files, Some(&*held)), 8 * 1024).expect("grounded");
+        assert_eq!(held, *context);
+    }
+
+    #[test]
+    fn without_a_model_explanations_read_the_agent_notes() {
+        let t = repo();
+        let c = ctx(&t);
+        let wt = git::feed::load_worktree(&t.repo, &c.labeler, 0)
+            .expect("worktree")
+            .expect("dirty");
+        let files = git::diff::load(&t.repo, wt.target).expect("diff");
+        assert!(
+            ground(&c, (&wt, &files, None), 8 * 1024).is_none(),
+            "no model, no notes"
+        );
+        t.write("AGENTS.md", "Never touch the build.\n");
+        let g = ground(&c, (&wt, &files, None), 8 * 1024).expect("notes");
+        assert!(g.contains("AGENTS.md") && g.contains("Never touch the build"));
+    }
+
+    #[test]
+    fn writes_describes_and_answers_about_the_architecture() {
+        let t = arch_repo();
+        let mut c = ctx(&t);
+        let Some(Msg::ArchLoaded(Ok(a))) = run(Effect::LoadArch, &c) else {
+            panic!("loaded")
+        };
+        let export = |replace| Effect::ExportArch {
+            model: Box::new(a.model.clone()),
+            replace,
+        };
+        let Some(Msg::ArchExported(Ok(path))) = run(export(true), &c) else {
+            panic!("exported")
+        };
+        // Without a yes, a file that is there stays.
+        let Some(Msg::ArchExported(Err(why))) = run(export(false), &c) else {
+            panic!("kept")
+        };
+        assert!(why.contains("exists now"), "{why}");
+        assert_eq!(path, crate::arch::MODEL_PATH);
+        let written = std::fs::read_to_string(t.path().join(path)).expect("written");
+        assert!(written.contains("[components.app]"), "{written}");
+        let question = crate::app::ArchQuestion {
+            model: a.model.clone(),
+            report: a.report.clone(),
+            question: "Why?".to_owned(),
+        };
+        let Some(Msg::ArchAnswered { result: Err(e), .. }) =
+            run(Effect::AskArch(Box::new(question.clone())), &c)
+        else {
+            panic!("no agent")
+        };
+        assert!(e.contains("no agent"), "{e}");
+        let Some(Msg::ArchBootstrapped(Err(e))) = run(Effect::BootstrapArch, &c) else {
+            panic!("no agent")
+        };
+        assert!(e.contains("no agent"), "{e}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("answer.json");
+        std::fs::write(
+            &script,
+            r#"{"components": [{"name": "core", "paths": ["src/**"], "role": "everything"}]}"#,
+        )
+        .expect("write");
+        c.explain = Some(Explainer {
+            agent: crate::explain::agent::Agent::Custom(format!(
+                "touch {}; cat > /dev/null; cat {}",
+                dir.path().join("ran").display(),
+                script.display()
+            )),
+            model: None,
+            timeout: Duration::from_secs(10),
+            max_diff_bytes: 1024,
+            cache: None,
+        });
+        let Some(Msg::ArchAnswered {
+            result: Ok(answer), ..
+        }) = run(Effect::AskArch(Box::new(question)), &c)
+        else {
+            panic!("answered")
+        };
+        assert!(answer.contains("core"), "{answer}");
+        // Without a cache there is nowhere to keep a described model, so
+        // the agent isn't even asked.
+        std::fs::remove_file(dir.path().join("ran")).expect("the question ran it");
+        let Some(Msg::ArchBootstrapped(Err(e))) = run(Effect::BootstrapArch, &c) else {
+            panic!("no cache")
+        };
+        assert!(e.contains("cache"), "{e}");
+        assert!(!dir.path().join("ran").exists(), "no agent run");
+        c.arch.cache = Some(crate::arch::cache::ArchCache::new(dir.path().join("cache")));
+        // A committed model wins over the cache, so read one without it.
+        std::fs::remove_file(t.path().join(crate::arch::MODEL_PATH)).expect("rm");
+        let Some(Msg::ArchBootstrapped(Ok(a))) = run(Effect::BootstrapArch, &c) else {
+            panic!("described")
+        };
+        assert_eq!(a.source, crate::arch::Source::Cached);
+        assert_eq!(a.model.components["core"].role, "everything");
+        // A repository with no supported code has nothing to describe.
+        let empty = TestRepo::new();
+        empty.write("README.md", "hi\n");
+        empty.commit("init");
+        let mut e = ctx(&empty);
+        e.explain = c.explain.clone();
+        e.arch.cache = c.arch.cache.clone();
+        let Some(Msg::ArchBootstrapped(Err(why))) = run(Effect::BootstrapArch, &e) else {
+            panic!("nothing")
+        };
+        assert!(why.contains("no Rust"), "{why}");
+    }
+
     #[test]
     fn explains_in_the_checkout_the_change_belongs_to() {
         let t = repo();
@@ -1215,6 +1797,7 @@ mod tests {
                     entry: Box::new(entry.clone()),
                     files: files.clone(),
                     fresh: true,
+                    model: None,
                 },
                 c,
             )

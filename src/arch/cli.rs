@@ -19,6 +19,7 @@ use crate::ast;
 use crate::config::{ArchCommand, CheckArgs, Config, Open};
 use crate::explain::agent::Groups;
 use crate::git::{self, Target, versions::Versions};
+use crate::labels::plural;
 
 /// `e` and the errors under it, as one line.
 fn describe(e: &dyn std::error::Error) -> String {
@@ -138,7 +139,9 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
             let sides =
                 Versions::of(&repo, Target::WorkingTree, Some(&root)).map_err(|e| describe(&e))?;
             (
-                checker.check_change(&facts, &files, &sides).0,
+                checker
+                    .check_change(&facts, &checker.walk(&root), &files, &sides)
+                    .0,
                 "uncommitted changes".to_owned(),
             )
         }
@@ -147,7 +150,9 @@ fn check(config: &Config, args: &CheckArgs, out: &mut dyn Write) -> Result<bool,
             let files = git::diff::load_since(&repo, since).map_err(|e| describe(&e))?;
             let sides = Versions::since(&repo, since, &root);
             (
-                checker.check_change(&facts, &files, &sides).0,
+                checker
+                    .check_change(&facts, &checker.walk(&root), &files, &sides)
+                    .0,
                 format!("changes since {base}"),
             )
         }
@@ -196,15 +201,6 @@ fn languages(report: &CheckReport) -> String {
     parts.join(", ")
 }
 
-/// `n` and `word`, with an `s` unless `n` is 1.
-fn plural(n: usize, word: &str) -> String {
-    match (n, word.strip_suffix('y')) {
-        (1, _) => format!("{n} {word}"),
-        (_, Some(stem)) => format!("{n} {stem}ies"),
-        _ => format!("{n} {word}s"),
-    }
-}
-
 /// A report for people.
 #[must_use]
 pub fn render(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
@@ -222,36 +218,17 @@ fn sanitized(text: &str) -> String {
     })
 }
 
-/// What a check couldn't look at: files past `--arch-max-files`, and
-/// source files it couldn't read (which fail `--strict`).
-fn left_out(report: &CheckReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    if report.skipped_files > 0 {
-        lines.push(format!(
-            "{} left out past --arch-max-files",
-            plural(report.skipped_files, "file")
-        ));
-    }
-    if let Some(first) = report.unread_files.first() {
-        lines.push(format!(
-            "{} couldn't be read (not UTF-8 text, unreadable, or behind a link), so went unchecked (first: {first})",
-            plural(report.unread_files.len(), "path")
-        ));
-    }
-    lines
-}
-
 fn render_raw(report: &CheckReport, source: Source, scope: &str, strict: bool) -> String {
     let mut s = format!(
         "vert check · {} · {scope} · {}\n",
         source.label(),
         languages(report)
     );
-    for line in left_out(report) {
+    for line in report.left_out() {
         let _ = writeln!(s, "  {line}");
     }
     if report.violations.is_empty() {
-        s.push_str("✓ no boundary violations\n");
+        let _ = writeln!(s, "{}", report.clean_claim("no boundary violations"));
     } else {
         let _ = writeln!(
             s,
@@ -369,20 +346,9 @@ fn init(
             "{MODEL_PATH} already exists; pass --force to replace it"
         ));
     }
-    let facts = ast::Repo::new(&root);
-    let read = super::read_repo(
-        &facts,
-        &root,
-        &super::default_ignores()?,
-        settings.max_files,
-    );
-    let files = &read.files;
-    let skeleton = bootstrap::skeleton(files, settings.depth);
-    if skeleton.components.is_empty() {
-        return Err("found no Rust, TypeScript or Go files to model".to_owned());
-    }
+    let survey = bootstrap::Survey::of(&root, settings)?;
     let model = if scan_only {
-        skeleton
+        survey.skeleton.clone()
     } else {
         let explainer = config
             .explainer(std::env::var_os("PATH").as_deref())
@@ -397,7 +363,7 @@ fn init(
         let groups = Groups::default();
         #[cfg(unix)]
         let watching = stop_on_signal(&groups)?;
-        let refined = bootstrap::refine(&explainer, &facts, &skeleton, files, &groups);
+        let refined = survey.refine(&explainer, &groups);
         #[cfg(unix)]
         watching.close();
         groups.stop_all();
@@ -420,7 +386,7 @@ fn init(
         format!("Wrote {MODEL_PATH}")
     };
     let checker = Checker::new(&model).map_err(|e| e.to_string())?;
-    let report = super::check_repo(&checker, &facts, &read);
+    let report = super::check_repo(&checker, &survey.repo, &survey.read);
     emit(
         out,
         &format!(
@@ -525,7 +491,7 @@ fn status(config: &Config, json: bool, out: &mut dyn Write) -> Result<bool, Stri
         plural(report.drift.len(), "drift item"),
         languages(report),
     );
-    for line in left_out(report) {
+    for line in report.left_out() {
         let _ = writeln!(s, "{line}");
     }
     if analysis.source == Source::Scan {
@@ -591,8 +557,9 @@ reason = "App stays pure"
         );
         let (ok, _) = vert(&t, &["check", "{repo}"]);
         let e = ok.expect_err("an invalid id");
-        assert!(e.contains('\u{1b}'), "the error quotes the id: {e:?}");
-        assert!(!sanitized(&format!("vert: {e}")).contains('\u{1b}'));
+        assert!(e.contains("`·[2Japp`"), "the error quotes the id: {e:?}");
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+        assert_eq!(sanitized("a\u{1b}[2J"), "a·[2J\n");
         assert_eq!(sanitized("a\nb"), "a\nb\n");
     }
 
@@ -1001,12 +968,15 @@ reason = "App stays pure"
                 line: None,
                 from: Some("a".to_owned()),
                 to: None,
+                item: Some("X".to_owned()),
                 detail: "a owns X".to_owned(),
             }],
             ..CheckReport::default()
         };
         let text = render(&report, Source::Cached, "whole repository", false);
         assert!(text.contains("2 files left out"), "{text}");
+        assert!(text.contains("? no boundary violations in what was read"));
+        assert!(!text.contains('✓'), "{text}");
         assert!(text.contains("1 other"));
         assert!(text.contains("△ 1 drift (fails with --strict)"));
         let strict = render(&report, Source::Cached, "whole repository", true);

@@ -11,7 +11,7 @@ in, and what deserves a second look.
 
 ```
  ◆ vert │ nibble  ⎇ main                                              ✦ 2 new  ● live
-  1 Branches    2 Feed    3 Hotspots    4 Search
+  1 Branches    2 Feed    3 Hotspots    4 Search    5 Arch
 
 ╭ Changes 143 ─────────────────────────────────────────────────────────────────────────╮
 │▌   now  working  Uncommitted changes across 2 modules               +26  ■■■■■  1 file│
@@ -105,8 +105,19 @@ in, and what deserves a second look.
   a part must never use. It reads Rust, TypeScript (with TSX and
   JavaScript) and Go with compiled-in tree-sitter grammars, so it runs
   offline in milliseconds and needs no compiler or language server.
-  `vert arch init` writes a first model for you. See
+  `vert arch init` writes a first model for you. With a model, feed and
+  branch rows carry badges: `⊘2` boundary violations, `△1` drift, `◇3`
+  public API changes, `?1` changed files vert couldn't read. A branch with
+  uncommitted work shows, for each count, the larger of its uncommitted and
+  committed ones. See
   [Architecture checks](#architecture-checks).
+- **Arch tab:** `5` shows the system map, the boundaries with live ✓ and ⊘,
+  each component with its dependencies, files and the lines of work
+  touching it, the flows and the decisions, so you can find your way round
+  a codebase you didn't write. It works on any repository: without
+  `.vert/arch.toml` it infers the components from the files and asks your
+  agent once to describe them, keeping the answer in vert's cache. See
+  [The Arch tab](#the-arch-tab).
 - **Inherits your terminal theme:** it only uses the 16 ANSI colours.
 
 ## Install
@@ -166,13 +177,14 @@ Press `?` inside vert for all keys. The essentials:
 
 | Where     | Keys                                                                   |
 | --------- | ---------------------------------------------------------------------- |
-| Anywhere  | `1` `2` `3` `4` / `tab` switch tab · `j` `k` move · `⏎` open · `esc` back · `q` quit · `M` agent and model |
+| Anywhere  | `1` `2` `3` `4` `5` / `tab` switch tab · `j` `k` move · `⏎` open · `esc` back · `q` quit · `M` agent and model |
 | Feed      | `n` next new change · `esc` clear filter · `r` reload                   |
 | Hotspots  | `w` time window · `m` files/modules · `⏎` filter feed · `o`/`e` view/edit |
 | Change    | `tab` switch pane · `/` find a file by name (`⏎` opens it, `esc` stops typing, `esc` again clears; leaving with nothing matched clears it) · `j` `k` move the cursor · `J` `K` scroll · `n` `N` hunks · `←` `→` sideways · `⏎`/`e` view/edit the file at the cursor · `v` select from the cursor, `v` again ends (`esc` clears) · `x` explain · `a` ask · `A` answers again · `f` fix |
 | File      | `j` `k` move the cursor · `n` `N` changes · `←` `→` sideways · `e` edit at the cursor · `v` select from the cursor, `v` again ends (`esc` clears) · `a` ask · `A` answers again · `f` fix (`a` `A` `f` when opened from a diff) |
 | Answers   | `j` `k` move between code pointers · `⏎` go to the code · `J` `K` scroll · `a` ask more · `esc` back |
-| Explain   | `tab` switch pane · `j` `k` move · `⏎` go to the code · `J` `K` scroll · `a` ask a question · `r` explain again · `space` mark a concern · `f` fix the marked concerns (else the selected one) · `c` last fix |
+| Explain   | `tab` switch pane · `j` `k` move · `⏎` go to the code · `J` `K` scroll · `a` ask a question · `r` explain again · `space` mark a concern or guardrail · `f` fix the marked ones (else the selected one) · `c` last fix |
+| Arch      | `h` `l` (or `←` `→`) outline/detail · `j` `k` move · `⏎` into the detail, then open the file · `J` `K` scroll · `a` ask about the architecture · `g` have the agent describe it (without a committed model; with one, the top) · `r` read the code again · `w` write `.vert/arch.toml` · `f` fix the selected violation |
 | Fix, Ask  | type the feedback or question · `⏎` send · `esc` cancel · `ctrl-w`/`ctrl-u` delete |
 | Agent     | `←` `→` choose the agent · type the model · `⏎` use · `esc` cancel |
 | Search    | type to search · `tab` files/text · `ctrl-w`/`ctrl-u` delete · `ctrl-e` edit |
@@ -190,8 +202,10 @@ and looks for one in this order:
 If no token is found, the Branches tab says so and shows everything else.
 vert only reads from GitHub: it lists open pull requests with their check
 status, and fetches a pull request's diff when you open it. It never fetches
-or pushes; the only writes to your repository are committing a fix's edits and, when you run `vert arch init`, writing `.vert/arch.toml`
-(see [Fixes](#fixes)), which `--no-fix-commit` turns off. Besides your repository, vert sends one
+or pushes; the only writes to your repository are committing a fix's edits
+(see [Fixes](#fixes)), which `--no-fix-commit` turns off, and writing
+`.vert/arch.toml` (never committed) when you run `vert arch init` or press
+`w` on the Arch tab. Besides your repository, vert sends one
 unauthenticated request a day to `api.github.com` for its own latest commit —
 no account, token or repository data involved — which is what powers the
 update notice. `--no-network` turns all GitHub access off.
@@ -250,11 +264,32 @@ model, if one is set, in `VERT_EXPLAIN_MODEL`.
 
 **What you get.** The answer opens as an outline:
 
-- an overview: the intent and, when the agent thinks one helps, a small
-  diagram of components, states, a flow or data;
+- an overview: the intent, how the change affects the shape of the code
+  (new coupling, a moved responsibility), and, when the agent thinks one
+  helps, a small diagram of components, states, a flow or data;
+- shape and guardrails: what vert's own check of the change found against
+  `.vert/arch.toml` (boundaries broken, new dependencies between
+  components, drift, public items added, removed or changed), then the
+  agent's judgement of the change against each invariant (✓ holds,
+  △ tension, ⊘ violated). vert's findings come from the code, not the
+  agent, and with a model (`.vert/arch.toml` or a cached one) they are
+  shown while the agent is still working. When vert didn't check the
+  change, this says why;
+- behaviours: what the program does differently, before and after, with
+  the tests the agent says check it, or *no test checks it*;
 - the steps, in the order to read them;
 - concerns, i.e. what deserves a second look;
-- the hunks that no step or diagram box covers. This is where to look first.
+- the hunks that no behaviour, step or diagram box covers, and the public
+  items and new dependencies vert found that nothing explains. This is
+  where to look first.
+
+The agent is told about the part of the architecture the change touches:
+its components and their neighbours, and the flows, boundaries and
+invariants about them, plus every decision. Without `.vert/arch.toml` (or a cached model) it
+gets the repository's `AGENTS.md` or `CLAUDE.md` instead, up to `--explain-max-diff-kb`.
+Boundary violations and strained invariants can be marked with `space` and
+fixed with `f` like concerns; the request names the rule, why it exists
+and where it is broken.
 
 Steps and boxes point at hunks of the diff, and `⏎` jumps to the code. vert
 checks every pointer against the real diff and drops any that point at
@@ -565,9 +600,11 @@ summary = "The UI uses only the 16 ANSI colours so vert inherits any terminal th
   none of its files exports, or a `verified_by` file that is gone.
 - Hidden files and directories (`.github/`, `.storybook/`) and
   `.gitignore`d paths are never read, in a whole-repository check or a
-  change (a deleted one is gone from the walk, so only `ignore_paths`
-  keeps its removed items out of the list), so a component made only of
-  them has no files.
+  change, so a component made only of them has no files. `.gitignore` only
+  speaks for files in the checkout: one a change deletes, or a branch adds
+  without being checked out, is left out when hidden or in `ignore_paths`.
+- Pull requests aren't checked, as GitHub's diff may not match the files
+  you have. Check out the branch and open its own diff (`b`) for that.
 - `ignore_paths` lists globs no check looks at; it defaults to lock files,
   `target`, `node_modules`, `vendor`, `dist` and `build` trees, and
   generated (`*.generated.*`), minified (`*.min.js`) and declaration
@@ -618,10 +655,59 @@ With `--cache` it keeps the model in vert's cache (`$XDG_CACHE_HOME/vert/arch`,
 readable only by you) instead, so nothing in the repository changes, and
 `vert check --cached` reads it.
 
+**Badges.** With a model, vert checks uncommitted work, every branch and
+the newest `--arch-max-checks` commits (default 40; older history is never
+checked), at most that many changes per pass, and marks their rows: `⊘`
+boundaries broken, `△` drift, `◇` public items changed, `?` changed files
+it couldn't read. Checks are local and run with `--no-network` too.
+
 **`vert arch status`** lists the components with their file counts, the
 dependencies between them, and what a check finds (`--json` for a
 script). Without `.vert/arch.toml` it uses the cached model, else the
 inferred components.
+
+### The Arch tab
+
+`5` opens a map of the repository's architecture, checked live against the
+code. The header says where the model came from (`.vert/arch.toml`, vert's
+cache, or inferred from the files), what the check finds and which
+languages it read. The outline lists:
+
+- **System map:** the components and the dependencies between them. A
+  dependency `allow_components` doesn't declare has a yellow arrow, one a
+  boundary forbids a red one.
+- **Boundaries**, each ✓ or ⊘ with its violations, and the **invariants**.
+  A ✓ means vert read everything: when it couldn't, or stopped at
+  `--arch-max-files`, a boundary without violations has a `?`, and the map
+  says what was left out.
+- **Components:** role, owned items (△ when no file exports one), what each
+  depends on and is used by, the lines of work touching it (`●`), commits
+  in the Hotspots tab's window, and its files.
+- **Flows**, drawn step by step, and **decisions**.
+- **Drift**, when there is any.
+
+`l` (or `⏎`) moves into the detail, where `j` `k` pick a file or a
+violation and `⏎` opens it. `f` on a violation (or a boundary with one)
+asks the fixer to remove it in vert's checkout, the same way as any fix.
+Once the fix is done, the architecture is read again.
+
+**Without a model.** The tab shows the components inferred from the files
+at once, offline. When a coding agent is set up, vert asks it once,
+read-only, to describe the architecture (as `vert arch init --cache`
+does) and keeps the model in `$XDG_CACHE_HOME/vert/arch`, so later runs
+read it from there and don't ask again. `g` asks again (with a committed
+`.vert/arch.toml` there is nothing to describe, and `g` goes to the top as
+elsewhere). `w` writes the
+model on screen to `.vert/arch.toml` (asking first when that file exists),
+for you to edit and commit; vert never commits it.
+
+**Questions.** `a` asks the agent about the architecture. It gets the
+model and what the check found, may read the code, and its answers appear
+in the outline as `Q1`, `Q2`, …. Answers are cached under the model, what
+the check found and the question; one given before the model changed says so.
+
+`.vert/arch.toml` and the code are watched: editing either reads the
+architecture again while the tab is open, or else when you next open it.
 
 ### Options
 
@@ -652,8 +738,9 @@ inferred components.
 | `--explain-model` / `VERT_EXPLAIN_MODEL` | agent's default | Model the agent uses, in its own naming |
 | `--explain-cmd` / `VERT_EXPLAIN_CMD` | — | Shell command to use instead of a known agent |
 | `--explain-timeout-secs` / `VERT_EXPLAIN_TIMEOUT_SECS` | 600 | How long an agent may take to explain or fix |
-| `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers |
+| `--explain-max-diff-kb` / `VERT_EXPLAIN_MAX_DIFF_KB` | 256 | Diff sent in full; to explain, later hunks go by header only; to fix, the excerpt stops at a line; to ask, also caps the replayed explanation and answers; also caps the agent notes sent without a model, and the model sent with a question on the Arch tab |
 | `--arch-max-files`       | 20000   | Most files an architecture check of the whole repository reads |
+| `--arch-max-checks`      | 40      | Newest commits that get architecture badges, and most changes checked in one pass |
 
 ## Development
 
@@ -680,7 +767,7 @@ Before the event loop starts, it hands `vert check` and `vert arch` to
 | ----------- | ---------------------------------------------------------------- |
 | `git`       | Feed entries (with a per-commit cache), branches and worktrees, collisions between them, structured diffs, both sides of a change, committing a fix's edits |
 | `ast`       | Imports, public items and tests of Rust, TypeScript and Go files (tree-sitter), resolved to repository paths, and what a change did to them |
-| `arch`      | The architecture model (`.vert/arch.toml`), its deterministic check, the inferred and agent-refined model and its cache, and `vert check` / `vert arch` |
+| `arch`      | The architecture model (`.vert/arch.toml`), its deterministic check (of the repository and of one change), the inferred and agent-refined model and its cache, questions about it, and `vert check` / `vert arch` |
 | `github`    | `origin` detection, token lookup, open pull requests and their diffs |
 | `explain`   | Prompts, agent routing, answer validation and caching, questions (follow-ups and from the diff), diagram layout |
 | `fix`       | Fix prompts, the agent's summary of what it changed, and the fix commit's message |

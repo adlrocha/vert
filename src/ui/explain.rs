@@ -9,15 +9,20 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{
-    Hints, clock, empty_state, highlight, marker, panel, plural, spinner, truncate, width, wrap,
+use super::pane::{self, Detail, change_style, diagram_rows, legend, not_read, scrolled};
+use super::{Hints, clean_style, clock, empty_state, panel, spinner, truncate, wrap};
+use crate::app::{
+    ConcernFix, ExplainView, Item, Pane, Status, Unchecked, concern_key, invariant_key, items,
+    violation_key,
 };
-use crate::app::{ConcernFix, ExplainView, Item, Pane, Status, concern_key, items};
-use crate::explain::question::Question;
-use crate::explain::{Change, Diagram, Explanation, Ref, tree};
+use crate::arch::check::ApiChangeKind;
+use crate::arch::guard::Guard;
+use crate::explain::InvariantStatus;
+use crate::explain::{Change, Diagram, Explanation};
 use crate::git::commit::Outcome;
 use crate::git::short_id;
 use crate::highlight::sanitize;
+use crate::labels::plural;
 use crate::theme;
 
 /// Footer hints for the explain view.
@@ -34,50 +39,68 @@ pub const EXPLAIN_HINTS: Hints = &[
     ("esc", "back"),
 ];
 
-/// What the concerns pane shows beside each concern: whether it is marked
+/// What the panes show beside each concern and guardrail: whether it is marked
 /// to fix, and how a fix asked for it went.
 #[derive(Debug, Clone, Copy)]
 pub struct ConcernMarks<'a> {
-    /// Concerns marked with `space`.
+    /// Concerns and guardrails marked with `space`.
     pub marked: &'a BTreeSet<String>,
-    /// Fixes asked for concerns of this diff, by [`concern_key`].
+    /// Fixes asked for concerns and guardrails of this diff, by their keys
+    /// in [`crate::app::Concerns`].
     pub fixes: Option<&'a BTreeMap<String, ConcernFix>>,
     /// The time now (Unix seconds), for how long a fix has run.
     pub now: i64,
 }
 
+/// How the fixes asked for a diff's concerns and guardrails went, by key.
+type Fixes<'a> = Option<&'a BTreeMap<String, ConcernFix>>;
+
 /// Draws the explain view.
 ///
 /// `asking` is since when the agent has been answering a follow-up question,
-/// and `fixes` how the fixes asked for its concerns went.
+/// and `fixes` how the fixes asked for its concerns and guardrails went.
+/// `guard` is vert's own architecture check of the change, shown while
+/// the agent works too, or why there is none.
 pub fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
     v: &mut ExplainView,
-    (asking, fixes): (Option<i64>, Option<&BTreeMap<String, ConcernFix>>),
+    (asking, fixes, guard): (Option<i64>, Fixes<'_>, Result<&Guard, Unchecked>),
     now: i64,
     tick: usize,
 ) {
     let [summary, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
-    draw_summary(frame, summary, v, asking, now, tick);
+    let unchecked = guard.err();
+    let guard = guard.ok();
+    draw_summary(frame, summary, v, (asking, guard), now, tick);
     match &v.status {
         Status::Asking(since) => {
             let block = panel(true);
             let inner = block.inner(body);
             frame.render_widget(block, body);
-            empty_state(
-                frame,
-                inner,
-                &format!(
-                    "{} Asking {} to explain this change…",
-                    spinner(tick),
-                    v.agent
-                ),
-                &format!(
-                    "{} so far · esc goes back to the diff; the answer is kept when it comes",
-                    clock(now - since)
-                ),
+            let waiting = format!(
+                "{} so far · esc goes back to the diff; the answer is kept when it comes",
+                clock(now - since)
             );
+            let asking = format!(
+                "{} Asking {} to explain this change…",
+                spinner(tick),
+                v.agent
+            );
+            match guard {
+                // What vert found itself needs no agent: shown at once.
+                Some(g) => {
+                    let mut out = Detail::new(usize::from(inner.width), None);
+                    out.blank();
+                    out.text(&asking, theme::bold());
+                    out.text(&waiting, theme::muted());
+                    out.blank();
+                    out.heading("Shape and guardrails, checked by vert");
+                    guard_facts(&mut out, g, None);
+                    frame.render_widget(Paragraph::new(out.lines), inner);
+                }
+                None => empty_state(frame, inner, &asking, &waiting),
+            }
         }
         Status::Failed(why) => {
             let block = panel(true);
@@ -104,7 +127,7 @@ pub fn draw(
             ]));
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        Status::Ready(..) => draw_ready(frame, body, v, fixes, now),
+        Status::Ready(..) => draw_ready(frame, body, v, (fixes, unchecked), now),
     }
 }
 
@@ -176,7 +199,7 @@ fn draw_summary(
     frame: &mut Frame<'_>,
     area: Rect,
     v: &ExplainView,
-    asking: Option<i64>,
+    (asking, guard): (Option<i64>, Option<&Guard>),
     now: i64,
     tick: usize,
 ) {
@@ -186,7 +209,24 @@ fn draw_summary(
     } else {
         e.summary.as_str()
     };
-    let [l1, l2, _] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
+    let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
+    if let Some(g) = guard {
+        let mut spans = vec![Span::raw(" ")];
+        let badge = g.badge();
+        if badge.violations == 0 {
+            let claim = g.report.clean_claim("no boundary broken");
+            spans.push(Span::styled(format!("{claim} "), clean_style(&g.report)));
+        }
+        spans.extend(super::badge_spans(Some(badge)));
+        let untested = v.explanation().map_or(0, |e| e.untested_behaviors);
+        if untested > 0 {
+            spans.push(Span::styled(
+                format!("· {} ", plural(untested, "untested behaviour")),
+                Style::default().fg(theme::WARN),
+            ));
+        }
+        frame.render_widget(Line::from(spans), l3);
+    }
     frame.render_widget(
         Line::from(vec![
             Span::raw(" "),
@@ -227,7 +267,7 @@ fn draw_ready(
     frame: &mut Frame<'_>,
     area: Rect,
     v: &mut ExplainView,
-    fixes: Option<&BTreeMap<String, ConcernFix>>,
+    (fixes, unchecked): (Fixes<'_>, Option<Unchecked>),
     now: i64,
 ) {
     // Borrowed by field, so the scroll positions stay writable.
@@ -253,32 +293,9 @@ fn draw_ready(
             .alignment(Alignment::Right),
         );
     }
-    let inner = block.inner(left);
-    frame.render_widget(block, left);
-    let height = usize::from(inner.height);
-    let offset = v.pos.scrolled(height, outline.len());
-    let w = usize::from(inner.width).saturating_sub(1);
-    let rows: Vec<Line<'_>> = outline
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(height)
-        .map(|(i, it)| {
-            let selected = i == v.pos.selected;
-            let (text, style) = outline_row(e, *it);
-            let style = if selected {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
-            };
-            let line = Line::from(vec![
-                marker(selected),
-                Span::styled(truncate(&text, w), style),
-            ]);
-            highlight(line, selected, w + 1)
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(rows), inner);
+    pane::outline(frame, left, block, (&mut v.pos, outline.len()), |i| {
+        outline_row(e, outline[i])
+    });
 
     let block = panel(v.pane == Pane::Detail).title(format!(" {} ", item_title(e, item)));
     let inner = block.inner(right);
@@ -289,18 +306,13 @@ fn draw_ready(
         fixes,
         now,
     };
-    let (lines, target_rows) = detail_lines(e, item, usize::from(inner.width), selected, marks);
+    let pane = (usize::from(inner.width), selected);
+    let (lines, target_rows) = detail_lines(e, item, pane, marks, unchecked);
     let h = usize::from(inner.height);
     v.height = h;
     v.rows = lines.len();
-    if let Some(&row) = selected.and_then(|t| target_rows.get(t)) {
-        if row < v.scroll {
-            v.scroll = row;
-        } else if h > 0 && row >= v.scroll + h {
-            v.scroll = row + 1 - h;
-        }
-    }
-    v.scroll = v.scroll.min(lines.len().saturating_sub(h.max(1)));
+    let cursor = selected.and_then(|t| target_rows.get(t).copied());
+    v.scroll = scrolled(v.scroll, h, lines.len(), cursor);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(v.scroll).take(h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
@@ -308,6 +320,29 @@ fn draw_ready(
 fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
     match item {
         Item::Overview => ("◆ Overview".to_owned(), theme::accent()),
+        Item::Guardrails => {
+            let broken = e.guard.as_ref().map_or(0, |g| g.report.violations.len())
+                + e.invariant_checks
+                    .iter()
+                    .filter(|c| c.status == InvariantStatus::Violated)
+                    .count();
+            if broken > 0 {
+                (
+                    format!("⊘ Guardrails {broken}"),
+                    Style::default().fg(theme::REMOVED),
+                )
+            } else if let Some(g) = &e.guard {
+                let r = &g.report;
+                (format!("{} Guardrails", r.clean_mark()), clean_style(r))
+            } else {
+                // Nothing was checked: no tick for it.
+                ("○ Guardrails".to_owned(), theme::muted())
+            }
+        }
+        Item::Behaviors => (
+            format!("◇ Behaviours {}", e.behaviors.len()),
+            Style::default().fg(theme::INFO),
+        ),
         Item::Step(i) => (
             format!(
                 "{:>2} {}",
@@ -321,7 +356,7 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
             Style::default().fg(theme::WARN),
         ),
         Item::Unexplained => (
-            format!("? Unexplained {}", e.unexplained.len()),
+            format!("? Unexplained {}", e.uncovered()),
             Style::default().fg(theme::HIGHLIGHT),
         ),
         Item::Question(i) => (
@@ -338,6 +373,8 @@ fn outline_row(e: &Explanation, item: Item) -> (String, Style) {
 fn item_title(e: &Explanation, item: Item) -> String {
     match item {
         Item::Overview => "Overview".to_owned(),
+        Item::Guardrails => "Shape and guardrails".to_owned(),
+        Item::Behaviors => "What it does differently".to_owned(),
         Item::Step(i) => format!("Step {} of {}", i + 1, e.steps.len()),
         Item::Concerns => "Worth a second look".to_owned(),
         Item::Unexplained => "Not covered by the walkthrough".to_owned(),
@@ -350,13 +387,15 @@ fn item_title(e: &Explanation, item: Item) -> String {
 fn detail_lines(
     e: &Explanation,
     item: Item,
-    pane_width: usize,
-    selected: Option<usize>,
+    (pane_width, selected): (usize, Option<usize>),
     marks: ConcernMarks<'_>,
+    unchecked: Option<Unchecked>,
 ) -> (Vec<Line<'static>>, Vec<usize>) {
     let mut out = Detail::new(pane_width, selected);
     match item {
         Item::Overview => overview(&mut out, e),
+        Item::Guardrails => guardrails(&mut out, e, marks, unchecked),
+        Item::Behaviors => behaviors(&mut out, e),
         Item::Step(i) => {
             if let Some(step) = e.steps.get(i) {
                 out.text(&step.title, theme::bold());
@@ -405,7 +444,7 @@ fn detail_lines(
         }
         Item::Unexplained => {
             out.text(
-                "No step or diagram box covers these hunks. They may be harmless, or work \
+                "No behaviour, step or diagram box covers these hunks. They may be harmless, or work \
                  nobody asked for: read them yourself.",
                 theme::muted(),
             );
@@ -413,6 +452,7 @@ fn detail_lines(
             for r in &e.unexplained {
                 out.reference(r);
             }
+            unaccounted(&mut out, e);
         }
         Item::Question(i) => {
             if let Some(q) = e.questions.get(i) {
@@ -423,148 +463,15 @@ fn detail_lines(
     (out.lines, out.targets)
 }
 
-/// Accumulates the right pane's lines. Every line starts with a one-column
-/// selection marker.
-pub(super) struct Detail {
-    pub(super) lines: Vec<Line<'static>>,
-    pub(super) targets: Vec<usize>,
-    selected: Option<usize>,
-    width: usize,
-}
-
-impl Detail {
-    /// An empty pane `pane_width` columns wide, with code pointer
-    /// `selected` highlighted.
-    pub(super) fn new(pane_width: usize, selected: Option<usize>) -> Self {
-        Self {
-            lines: Vec::new(),
-            targets: Vec::new(),
-            selected,
-            width: pane_width.saturating_sub(2).max(8),
-        }
-    }
-
-    fn push(&mut self, spans: Vec<Span<'static>>) {
-        let mut line = vec![Span::raw(" ")];
-        line.extend(spans);
-        self.lines.push(Line::from(line));
-    }
-
-    pub(super) fn blank(&mut self) {
-        self.lines.push(Line::raw(""));
-    }
-
-    pub(super) fn heading(&mut self, text: &str) {
-        self.push(vec![Span::styled(text.to_owned(), theme::accent_bold())]);
-    }
-
-    pub(super) fn text(&mut self, text: &str, style: Style) {
-        for l in wrap(text, self.width) {
-            self.push(vec![Span::styled(l, style)]);
-        }
-    }
-
-    /// Wrapped text after a marker, continuation lines indented to match.
-    pub(super) fn prefixed(&mut self, mark: &str, style: Style, text: &str) {
-        let indent = width(mark);
-        for (i, l) in wrap(text, self.width.saturating_sub(indent).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let lead = if i == 0 {
-                Span::styled(mark.to_owned(), style)
-            } else {
-                Span::raw(" ".repeat(indent))
-            };
-            self.push(vec![lead, Span::styled(l, theme::text())]);
-        }
-    }
-
-    /// Wrapped text in `style`, every line indented by `indent` columns.
-    pub(super) fn indented(&mut self, indent: usize, text: &str, style: Style) {
-        for l in wrap(text, self.width.saturating_sub(indent).max(1)) {
-            self.push(vec![Span::raw(" ".repeat(indent)), Span::styled(l, style)]);
-        }
-    }
-
-    /// Marks the next line as the code pointer with the next target index,
-    /// returning whether it is the selected one.
-    fn target(&mut self) -> bool {
-        let index = self.targets.len();
-        self.targets.push(self.lines.len());
-        self.selected == Some(index)
-    }
-
-    /// Starts the last pushed line with the selection marker.
-    fn mark_last(&mut self) {
-        self.mark_at(self.lines.len().saturating_sub(1));
-    }
-
-    /// Starts line `row` with the selection marker.
-    fn mark_at(&mut self, row: usize) {
-        if let Some(line) = self.lines.get_mut(row)
-            && let Some(first) = line.spans.first_mut()
-        {
-            *first = marker(true);
-        }
-    }
-
-    /// What was asked, and where in the change, when asked from the diff.
-    pub(super) fn asked(&mut self, question: &str, place: Option<&str>) {
-        self.prefixed("Q ", Style::default().fg(theme::INFO), question);
-        if let Some(place) = place {
-            self.indented(2, &format!("about {place}"), theme::muted());
-        }
-    }
-
-    /// A question, its answer and the code the answer points at.
-    pub(super) fn question(&mut self, q: &Question) {
-        self.asked(&q.question, q.about.as_deref());
-        self.answer(q);
-    }
-
-    /// An answer and the code it points at, under its question.
-    pub(super) fn answer(&mut self, q: &Question) {
-        self.blank();
-        for (n, paragraph) in q.answer.split("\n\n").enumerate() {
-            if n > 0 {
-                self.blank();
-            }
-            self.text(paragraph, theme::text());
-        }
-        if !q.refs.is_empty() {
-            self.blank();
-            self.heading("Code");
-        }
-        for r in &q.refs {
-            self.reference(r);
-        }
-    }
-
-    pub(super) fn reference(&mut self, r: &Ref) {
-        let selected = self.target();
-        let path_w = width(&r.path);
-        let label = truncate(&r.label, self.width.saturating_sub(path_w + 4));
-        let style = if selected {
-            theme::accent_bold()
-        } else {
-            theme::bold()
-        };
-        self.push(vec![
-            Span::styled("› ", theme::accent()),
-            Span::styled(truncate(&r.path, self.width.saturating_sub(2)), style),
-            Span::styled(format!("  {label}"), theme::muted()),
-        ]);
-        if selected {
-            self.mark_last();
-        }
-    }
-}
-
 fn overview(out: &mut Detail, e: &Explanation) {
     out.heading("Intent");
     out.text(&e.intent, theme::text());
     out.blank();
+    if let Some(shape) = &e.arch_impact {
+        out.heading("Shape");
+        out.text(shape, theme::text());
+        out.blank();
+    }
     match &e.diagram {
         Some(d) => diagram(out, d),
         None => out.text(
@@ -573,7 +480,11 @@ fn overview(out: &mut Detail, e: &Explanation) {
         ),
     }
     out.blank();
-    let mut counts = vec![plural(e.steps.len(), "step")];
+    let mut counts = Vec::new();
+    if !e.behaviors.is_empty() {
+        counts.push(plural(e.behaviors.len(), "behaviour"));
+    }
+    counts.push(plural(e.steps.len(), "step"));
     if !e.concerns.is_empty() {
         counts.push(plural(e.concerns.len(), "concern"));
     }
@@ -585,18 +496,202 @@ fn overview(out: &mut Detail, e: &Explanation) {
     out.text(&counts.join(" · "), theme::muted());
 }
 
-/// The marker and colour of a node or arrow, by how the change affects it.
-fn change_style(change: Change) -> (&'static str, Style) {
-    match change {
-        Change::Added => ("+", Style::default().fg(theme::ADDED)),
-        Change::Changed => ("~", Style::default().fg(theme::WARN)),
-        Change::Removed => (
-            "−",
-            Style::default()
-                .fg(theme::REMOVED)
-                .add_modifier(Modifier::CROSSED_OUT),
+/// *Guardrails*: what vert's check found, or why it is `unchecked`, then the agent's judgement
+/// against each invariant. Violations and strained invariants are stops,
+/// marked like concerns.
+fn guardrails(
+    out: &mut Detail,
+    e: &Explanation,
+    marks: ConcernMarks<'_>,
+    unchecked: Option<Unchecked>,
+) {
+    match &e.guard {
+        Some(g) => guard_facts(out, g, Some(marks)),
+        None => out.text(
+            match unchecked {
+                Some(Unchecked::NoModel) => "vert didn't check this change: there is no architecture model. Write .vert/arch.toml, or open the Arch tab (5).",
+                Some(Unchecked::Unreadable) => "vert can't check this change: it can't read the architecture model. The Arch tab (5) says why.",
+                Some(Unchecked::Unavailable) => "vert can't check this change: pull requests aren't checked (a branch's own diff is), and otherwise its checkout can't be read.",
+                Some(Unchecked::Pending) | None => "vert is checking this change…",
+            },
+            theme::muted(),
         ),
-        Change::Same => ("", theme::muted()),
+    }
+    if e.invariant_checks.is_empty() {
+        return;
+    }
+    out.blank();
+    out.heading("Invariants, as the agent judged them");
+    for c in &e.invariant_checks {
+        let (glyph, style) = match c.status {
+            InvariantStatus::Holds => ("✓ ", Style::default().fg(theme::ADDED)),
+            InvariantStatus::Tension => ("△ ", Style::default().fg(theme::WARN)),
+            InvariantStatus::Violated => ("⊘ ", Style::default().fg(theme::REMOVED)),
+            InvariantStatus::NotApplicable => ("– ", theme::muted()),
+        };
+        let text = if c.detail.is_empty() {
+            c.id.clone()
+        } else {
+            format!("{}: {}", c.id, c.detail)
+        };
+        if c.status.fixable() {
+            mark_line(out, &invariant_key(c), glyph, style, &text, marks);
+        } else {
+            out.prefixed(glyph, style, &text);
+        }
+    }
+}
+
+/// A markable guardrail: `[x]`, its glyph and text, the cursor when on
+/// it, and how its fix went.
+fn mark_line(
+    out: &mut Detail,
+    key: &str,
+    glyph: &str,
+    style: Style,
+    text: &str,
+    marks: ConcernMarks<'_>,
+) {
+    let selected = out.target();
+    let first = out.lines.len();
+    let boxed = if marks.marked.contains(key) {
+        format!("[x] {glyph}")
+    } else {
+        format!("[ ] {glyph}")
+    };
+    out.prefixed(&boxed, style, text);
+    if selected {
+        out.mark_at(first);
+    }
+    if let Some(fix) = marks.fixes.and_then(|f| f.get(key)) {
+        let (text, style) = fix_status(fix, marks.now);
+        out.indented(4, &text, style);
+    }
+}
+
+/// What vert's own check of a change found: violations (stops that
+/// can be marked, given `marks`), new dependencies, drift and public API changes.
+fn guard_facts(out: &mut Detail, g: &Guard, marks: Option<ConcernMarks<'_>>) {
+    let r = &g.report;
+    let red = Style::default().fg(theme::REMOVED);
+    not_read(out, r);
+    if r.violations.is_empty() {
+        out.text(&r.clean_claim("No boundary broken"), clean_style(r));
+    } else {
+        out.heading("Boundaries broken");
+        for v in &r.violations {
+            let text = format!(
+                "{}:{} {}: {} imports {}",
+                v.path, v.line, v.rule, v.from, v.import
+            );
+            if let Some(marks) = marks {
+                mark_line(out, &violation_key(v), "⊘ ", red, &text, marks);
+            } else {
+                out.prefixed("⊘ ", red, &text);
+            }
+        }
+    }
+    if !g.new_edges.is_empty() {
+        out.blank();
+        out.heading("New dependencies between components");
+        for e in &g.new_edges {
+            out.prefixed(
+                "→ ",
+                Style::default().fg(theme::INFO),
+                &format!("{} → {} ({})", e.from, e.to, e.samples.join(", ")),
+            );
+        }
+    }
+    if !r.drift.is_empty() {
+        out.blank();
+        out.heading("Drift from the model");
+        for d in &r.drift {
+            out.prefixed("△ ", Style::default().fg(theme::WARN), &d.detail);
+        }
+    }
+    if !r.api_changes.is_empty() {
+        out.blank();
+        out.heading("Public API");
+        for c in &r.api_changes {
+            let (mark, style) = match c.change {
+                ApiChangeKind::Added => ("+ ", Style::default().fg(theme::ADDED)),
+                ApiChangeKind::Removed => ("− ", Style::default().fg(theme::REMOVED)),
+                ApiChangeKind::Changed => ("~ ", Style::default().fg(theme::WARN)),
+            };
+            out.prefixed(
+                mark,
+                style,
+                &format!("{} {}  {}", c.symbol.kind.name(), c.symbol.name, c.path),
+            );
+        }
+    }
+}
+
+/// *Behaviours*: each, before and after, the tests said to check it, and
+/// the code that makes it.
+fn behaviors(out: &mut Detail, e: &Explanation) {
+    for (i, b) in e.behaviors.iter().enumerate() {
+        if i > 0 {
+            out.blank();
+        }
+        out.push(vec![
+            Span::styled(b.title.clone(), theme::bold()),
+            Span::styled(format!("  {}", b.kind.label()), theme::muted()),
+        ]);
+        if !b.before.is_empty() {
+            out.prefixed("before ", theme::muted(), &b.before);
+        }
+        if !b.after.is_empty() {
+            out.prefixed("after  ", theme::muted(), &b.after);
+        }
+        if b.verified_by_tests.is_empty() {
+            out.text("no test checks it", Style::default().fg(theme::WARN));
+        } else {
+            out.prefixed(
+                "✓ ",
+                Style::default().fg(theme::ADDED),
+                &b.verified_by_tests.join(", "),
+            );
+        }
+        for r in &b.refs {
+            out.reference(r);
+        }
+    }
+}
+
+/// What vert found that no claim points at, after the unexplained hunks.
+fn unaccounted(out: &mut Detail, e: &Explanation) {
+    if !e.unaccounted_symbols.is_empty() {
+        out.blank();
+        out.heading("Public items nothing explains");
+        for (path, s) in &e.unaccounted_symbols {
+            out.prefixed(
+                "◇ ",
+                Style::default().fg(theme::INFO),
+                &format!("{} {}  {path}", s.kind.name(), s.name),
+            );
+        }
+    }
+    if !e.unaccounted_edges.is_empty() {
+        out.blank();
+        out.heading("New dependencies nothing explains");
+        for edge in &e.unaccounted_edges {
+            out.prefixed(
+                "→ ",
+                Style::default().fg(theme::INFO),
+                &format!("{} → {} ({})", edge.from, edge.to, edge.samples.join(", ")),
+            );
+        }
+    }
+    if e.untested_behaviors > 0 {
+        out.blank();
+        out.text(
+            &format!(
+                "{} no test is said to check.",
+                plural(e.untested_behaviors, "behaviour")
+            ),
+            Style::default().fg(theme::WARN),
+        );
     }
 }
 
@@ -611,71 +706,55 @@ fn diagram(out: &mut Detail, d: &Diagram) {
         out.text(&d.title, theme::muted());
     }
     out.blank();
-    for row in tree::layout(d) {
-        let node = &d.nodes[row.node];
-        let arrow = row.edge.map(|i| &d.edges[i]);
-        let (_, arrow_style) = change_style(arrow.map_or(Change::Same, |a| a.change));
-        let (mark, style) = change_style(node.change);
-        if row.chained {
-            // The only arrow out of the node above runs straight down.
-            let label = arrow.map_or("", |a| a.label.as_str());
-            let text = truncate(label, out.width.saturating_sub(width(&row.prefix) + 3));
-            out.push(vec![
-                Span::styled(row.prefix.clone(), theme::muted()),
-                Span::styled("↓", arrow_style),
-                Span::styled(format!("  {text}"), arrow_style),
-            ]);
-        }
-        let target = crate::app::row_pointer(d, &row).is_some();
-        let selected = target && out.target();
-        let mut spans = Vec::new();
-        // The tree lines stay muted; the arrow head takes the arrow's colour.
-        let (stem, head) = row
-            .prefix
-            .strip_suffix("▶ ")
-            .map_or((row.prefix.as_str(), ""), |s| (s, "▶ "));
-        spans.push(Span::styled(stem.to_owned(), theme::muted()));
-        spans.push(Span::styled(head.to_owned(), arrow_style));
-        let label_style = match (node.change, selected) {
-            (_, true) => theme::accent_bold(),
-            (Change::Same, false) => theme::text(),
-            (_, false) => style.add_modifier(Modifier::BOLD),
-        };
-        spans.push(Span::styled(node.label.clone(), label_style));
-        if !mark.is_empty() {
-            spans.push(Span::styled(format!(" {mark}"), style));
-        }
-        if row.repeat {
-            spans.push(Span::styled(" ↺", theme::muted()));
-        }
-        if let Some(a) = arrow.filter(|a| !a.label.is_empty() && !row.chained) {
-            spans.push(Span::styled(format!("  {}", a.label), arrow_style));
-        }
-        let used: usize = spans.iter().map(|s| width(&s.content)).sum();
-        if used > out.width {
-            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-            spans = vec![Span::styled(truncate(&text, out.width), label_style)];
-        }
-        out.push(spans);
-        if selected {
-            out.mark_last();
-        }
-    }
+    diagram_rows(out, d, |i| change_style(d.edges[i].change).1);
     out.blank();
-    let legend: Vec<Span<'static>> = [Change::Added, Change::Changed, Change::Removed]
-        .into_iter()
-        .zip(["added", "changed", "removed"])
-        .flat_map(|(c, word)| {
-            let (mark, style) = change_style(c);
-            [
-                Span::styled(
-                    mark.to_owned(),
-                    style.remove_modifier(Modifier::CROSSED_OUT),
-                ),
-                Span::styled(format!(" {word}   "), theme::muted()),
-            ]
-        })
-        .chain([Span::styled("↺ drawn above", theme::muted())])
-        .collect();
-    out.push(legend);
+    let mark = |change, word| {
+        let (mark, style) = change_style(change);
+        (mark, style.remove_modifier(Modifier::CROSSED_OUT), word)
+    };
+    legend(
+        out,
+        &[
+            mark(Change::Added, "added"),
+            mark(Change::Changed, "changed"),
+            mark(Change::Removed, "removed"),
+        ],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guardrails_get_a_tick_only_when_vert_checked_the_change() {
+        let unchecked = Explanation::default();
+        let (row, _) = outline_row(&unchecked, Item::Guardrails);
+        assert_eq!(row, "○ Guardrails");
+        let checked = Explanation {
+            guard: Some(Box::default()),
+            ..Explanation::default()
+        };
+        let (row, _) = outline_row(&checked, Item::Guardrails);
+        assert_eq!(row, "✓ Guardrails");
+        // A check that couldn't read a changed file can't vouch for it.
+        let guard = Guard {
+            report: crate::arch::check::CheckReport {
+                unread_files: vec!["src/link".to_owned()],
+                ..crate::arch::check::CheckReport::default()
+            },
+            ..Guard::default()
+        };
+        let mut out = Detail::new(120, None);
+        guard_facts(&mut out, &guard, None);
+        let text: String = out.lines.iter().map(ToString::to_string).collect();
+        assert!(text.contains("src/link") && text.contains("in what was read"));
+        assert!(!text.contains('✓'), "{text}");
+        let partial = Explanation {
+            guard: Some(Box::new(guard)),
+            ..Explanation::default()
+        };
+        let (row, _) = outline_row(&partial, Item::Guardrails);
+        assert_eq!(row, "? Guardrails");
+    }
 }

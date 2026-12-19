@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use git2::{Oid, Repository};
 
 use super::{Context, GitError, Target};
-use crate::ast::Sides;
+use crate::ast::{Files, Sides};
 
 /// Where one side of a change is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,14 +93,80 @@ impl<'r> Versions<'r> {
         match side {
             Side::Missing => None,
             Side::Workdir(dir) => std::fs::read_to_string(dir.join(path)).ok(),
-            Side::Commit(oid) => {
-                let tree = self.repo.find_commit(*oid).ok()?.tree().ok()?;
-                let entry = tree.get_path(Path::new(path)).ok()?;
-                let blob = entry.to_object(self.repo).ok()?.peel_to_blob().ok()?;
-                String::from_utf8(blob.content().to_vec()).ok()
-            }
+            Side::Commit(oid) => read_blob(self.repo, *oid, path),
         }
     }
+}
+
+/// The files of a commit, read from its tree.
+struct CommitFiles {
+    repo: Repository,
+    commit: Oid,
+}
+
+impl std::fmt::Debug for CommitFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CommitFiles").field(&self.commit).finish()
+    }
+}
+
+impl CommitFiles {
+    fn tree(&self) -> Option<git2::Tree<'_>> {
+        self.repo.find_commit(self.commit).ok()?.tree().ok()
+    }
+
+    fn kind(&self, path: &str) -> Option<git2::ObjectType> {
+        self.tree()?.get_path(Path::new(path)).ok()?.kind()
+    }
+}
+
+impl Files for CommitFiles {
+    fn is_file(&self, path: &str) -> bool {
+        self.kind(path) == Some(git2::ObjectType::Blob)
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        path.is_empty() || self.kind(path) == Some(git2::ObjectType::Tree)
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        read_blob(&self.repo, self.commit, path)
+    }
+
+    fn list(&self, dir: &str) -> Vec<(String, bool)> {
+        let Some(root) = self.tree() else {
+            return Vec::new();
+        };
+        let tree = if dir.is_empty() {
+            Some(root)
+        } else {
+            root.get_path(Path::new(dir))
+                .and_then(|e| e.to_object(&self.repo))
+                .and_then(|o| o.peel_to_tree())
+                .ok()
+        };
+        let link = i32::from(git2::FileMode::Link);
+        tree.iter()
+            .flat_map(git2::Tree::iter)
+            .filter(|e| e.filemode() != link)
+            .filter_map(|e| {
+                let is_dir = match e.kind()? {
+                    git2::ObjectType::Tree => true,
+                    git2::ObjectType::Blob => false,
+                    _ => return None,
+                };
+                Some((e.name().ok()?.to_owned(), is_dir))
+            })
+            .collect()
+    }
+}
+
+/// The text of `path` in `commit`, if it holds one there.
+fn read_blob(repo: &Repository, commit: Oid, path: &str) -> Option<String> {
+    let tree = repo.find_commit(commit).ok()?.tree().ok()?;
+    let entry = tree.get_path(Path::new(path)).ok()?;
+    let blob = entry.to_object(repo).ok()?.peel_to_blob().ok()?;
+    String::from_utf8(blob.content().to_vec()).ok()
 }
 
 impl Sides for Versions<'_> {
@@ -115,12 +181,59 @@ impl Sides for Versions<'_> {
     fn knows_old(&self) -> bool {
         self.old != Side::Missing
     }
+
+    fn files(&self) -> Option<Box<dyn Files>> {
+        let Side::Commit(commit) = self.new else {
+            return None;
+        };
+        let repo = Repository::open(self.repo.path()).ok()?;
+        Some(Box::new(CommitFiles { repo, commit }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::git::testutil::TestRepo;
+
+    #[test]
+    fn a_commit_s_imports_resolve_against_its_own_files() {
+        let t = TestRepo::new();
+        t.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n[package]\nname = \"demo\"\n",
+        );
+        t.write("src/lib.rs", "");
+        t.commit("before");
+        t.write("crates/extra/Cargo.toml", "[package]\nname = \"extra\"\n");
+        t.write("crates/extra/src/lib.rs", "pub mod deep;\n");
+        t.write("crates/extra/src/deep.rs", "pub fn x() {}\n");
+        let added = t.commit("a crate");
+        std::fs::remove_dir_all(t.path().join("crates")).expect("rm");
+
+        let sides = Versions::of(&t.repo, Target::Commit(added), None).expect("commit");
+        let files = sides.files().expect("a commit's");
+        assert!(files.is_file("src/lib.rs") && !files.is_file("src"));
+        assert!(files.is_dir("crates/extra") && files.is_dir("") && !files.is_dir("gone"));
+        assert_eq!(files.read("gone.rs"), None);
+        assert_eq!(files.list("gone"), []);
+        let mut names = files.list("crates/extra");
+        names.sort();
+        assert_eq!(
+            names,
+            [("Cargo.toml".to_owned(), false), ("src".to_owned(), true)]
+        );
+        assert!(format!("{files:?}").contains(&added.to_string()));
+        let resolved = |repo: &crate::ast::Repo| {
+            let facts = repo.facts("src/lib.rs", "use extra::deep::x;\n");
+            facts.imports.first().and_then(|i| i.resolved.clone())
+        };
+        let then = crate::ast::Repo::over(t.path(), files);
+        assert_eq!(resolved(&then).as_deref(), Some("crates/extra/src/deep.rs"));
+        assert_eq!(resolved(&crate::ast::Repo::new(t.path())), None);
+        let here = Versions::of(&t.repo, Target::WorkingTree, None).expect("worktree");
+        assert!(here.files().is_none(), "the checkout's own");
+    }
 
     #[test]
     fn reads_both_sides_of_each_target() {

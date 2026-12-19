@@ -8,26 +8,25 @@
 //! longest module prefix that exists.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use tree_sitter::Node;
 
 use super::{
-    FileFacts, Import, Language, Repo, Symbol, SymbolKind, children, join, line, parent, signature,
-    text,
+    FileFacts, Files, Import, Language, Repo, Symbol, SymbolKind, children, join, line, parent,
+    signature, text,
 };
 
 /// Path roots that always count as imports when written inline.
 const ROOTS: [&str; 6] = ["crate", "self", "super", "std", "core", "alloc"];
 
-/// The crates of the repository at `root` (name, with dashes as
+/// The crates among `files` (name, with dashes as
 /// underscores, to the directory holding its `Cargo.toml`), and every
 /// dependency name declared, read from the root `Cargo.toml` and its
 /// workspace members'.
-pub(super) fn crates(root: &Path) -> (BTreeMap<String, String>, BTreeSet<String>) {
+pub(super) fn crates(files: &dyn Files) -> (BTreeMap<String, String>, BTreeSet<String>) {
     let mut crates = BTreeMap::new();
     let mut deps = BTreeSet::new();
-    let Some(manifest) = read_manifest(root, "") else {
+    let Some(manifest) = read_manifest(files, "") else {
         return (crates, deps);
     };
     let mut dirs = vec![String::new()];
@@ -38,10 +37,10 @@ pub(super) fn crates(root: &Path) -> (BTreeMap<String, String>, BTreeSet<String>
         .cloned()
         .unwrap_or_default();
     for member in members.iter().filter_map(toml::Value::as_str) {
-        dirs.extend(expand_member(root, member));
+        dirs.extend(expand_member(files, member));
     }
     for dir in dirs {
-        let Some(manifest) = read_manifest(root, &dir) else {
+        let Some(manifest) = read_manifest(files, &dir) else {
             continue;
         };
         if let Some(name) = manifest
@@ -69,15 +68,14 @@ pub(super) fn crates(root: &Path) -> (BTreeMap<String, String>, BTreeSet<String>
 }
 
 /// The `Cargo.toml` in `dir` (repository-relative), parsed.
-fn read_manifest(root: &Path, dir: &str) -> Option<toml::Table> {
-    let text = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).ok()?;
-    text.parse().ok()
+fn read_manifest(files: &dyn Files, dir: &str) -> Option<toml::Table> {
+    files.read(&join(dir, "Cargo.toml"))?.parse().ok()
 }
 
 /// The directories a workspace `members` entry names: itself, or each
 /// directory its glob (`crates/*`, `crates/foo-*`, `crates/**`) matches
 /// that holds a `Cargo.toml`.
-fn expand_member(root: &Path, member: &str) -> Vec<String> {
+fn expand_member(files: &dyn Files, member: &str) -> Vec<String> {
     const MAX_DEPTH: usize = 4;
     let member = member.trim_end_matches('/');
     let is_glob = |s: &str| s.contains(['*', '?', '[', '{']);
@@ -96,18 +94,12 @@ fn expand_member(root: &Path, member: &str) -> Vec<String> {
     let mut dirs = Vec::new();
     let mut queue = vec![(base, 0)];
     while let Some((dir, depth)) = queue.pop() {
-        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        for (name, is_dir) in files.list(&dir) {
+            if !is_dir {
                 continue;
             }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
             let path = join(&dir, &name);
-            if glob.is_match(&path) && root.join(&path).join("Cargo.toml").is_file() {
+            if glob.is_match(&path) && files.is_file(&join(&path, "Cargo.toml")) {
                 dirs.push(path.clone());
             }
             if depth + 1 < MAX_DEPTH && !name.starts_with('.') && name != "target" {

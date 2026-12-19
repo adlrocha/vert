@@ -144,12 +144,59 @@ pub struct FileFacts {
     pub tests: Vec<String>,
 }
 
+/// The files imports are resolved against, by repository-relative path: a
+/// checkout's, or a commit's ([`Sides::files`]).
+pub trait Files: std::fmt::Debug {
+    /// Whether `path` is a file.
+    fn is_file(&self, path: &str) -> bool;
+    /// Whether `path` is a directory.
+    fn is_dir(&self, path: &str) -> bool;
+    /// The text of `path`, if it is a text file.
+    fn read(&self, path: &str) -> Option<String>;
+    /// The names of the files and directories in `dir`, each with whether
+    /// it is a directory; links are left out.
+    fn list(&self, dir: &str) -> Vec<(String, bool)>;
+}
+
+/// The files on disk in a checkout.
+#[derive(Debug)]
+struct Disk(PathBuf);
+
+impl Files for Disk {
+    fn is_file(&self, path: &str) -> bool {
+        self.0.join(path).is_file()
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        self.0.join(path).is_dir()
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.0.join(path)).ok()
+    }
+
+    fn list(&self, dir: &str) -> Vec<(String, bool)> {
+        let Ok(entries) = std::fs::read_dir(self.0.join(dir)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let kind = e.file_type().ok()?;
+                let name = e.file_name().into_string().ok()?;
+                (kind.is_file() || kind.is_dir()).then(|| (name, kind.is_dir()))
+            })
+            .collect()
+    }
+}
+
 /// How the files of a repository refer to each other: where its Rust
 /// crates, TypeScript configs and Go modules are, so imports resolve to
 /// repository paths.
 #[derive(Debug)]
 pub struct Repo {
     root: PathBuf,
+    files: Box<dyn Files>,
     /// Rust crates by name (dashes as underscores): the directory whose
     /// `src` holds the crate's modules.
     crates: BTreeMap<String, String>,
@@ -168,9 +215,17 @@ impl Repo {
     /// configurations are read as files need them.
     #[must_use]
     pub fn new(root: &Path) -> Self {
-        let (crates, extern_crates) = rust::crates(root);
+        Self::over(root, Box::new(Disk(root.to_path_buf())))
+    }
+
+    /// Like [`Repo::new`], but imports resolve against `files` rather than
+    /// those in `root`: for a commit that isn't the one checked out.
+    #[must_use]
+    pub fn over(root: &Path, files: Box<dyn Files>) -> Self {
+        let (crates, extern_crates) = rust::crates(files.as_ref());
         Self {
             root: root.to_path_buf(),
+            files,
             crates,
             extern_crates,
             tsconfigs: RefCell::default(),
@@ -187,19 +242,19 @@ impl Repo {
     /// Whether the repository-relative `path` is a file.
     #[must_use]
     pub fn is_file(&self, path: &str) -> bool {
-        !path.is_empty() && self.root.join(path).is_file()
+        !path.is_empty() && self.files.is_file(path)
     }
 
     /// Whether the repository-relative `path` is a directory.
     #[must_use]
     pub fn is_dir(&self, path: &str) -> bool {
-        self.root.join(path).is_dir()
+        self.files.is_dir(path)
     }
 
     /// Reads the repository-relative `path`, if it is a text file.
     #[must_use]
     pub fn read(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(self.root.join(path)).ok()
+        self.files.read(path)
     }
 
     /// A file standing for the directory `dir` (a Go package): its first
@@ -207,12 +262,12 @@ impl Repo {
     /// for it.
     #[must_use]
     pub fn representative(&self, dir: &str) -> Option<String> {
-        let mut names: Vec<String> = std::fs::read_dir(self.root.join(dir))
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| Language::of(n).is_some())
+        let mut names: Vec<String> = self
+            .files
+            .list(dir)
+            .into_iter()
+            .filter(|(n, is_dir)| !is_dir && Language::of(n).is_some())
+            .map(|(n, _)| n)
             .collect();
         names.sort_by_key(|n| (n.ends_with("_test.go"), n.clone()));
         names.first().map(|n| join(dir, n))
@@ -433,6 +488,11 @@ pub trait Sides {
     /// request's base), a file the change didn't add can't be compared.
     fn knows_old(&self) -> bool {
         true
+    }
+    /// All the files there are after the change, when those aren't the
+    /// ones in the checkout: a branch or commit that isn't checked out.
+    fn files(&self) -> Option<Box<dyn Files>> {
+        None
     }
 }
 

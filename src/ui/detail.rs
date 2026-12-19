@@ -7,14 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::feed::{chips, file_row};
-use super::{
-    Hints, empty_state, highlight, module_list, panel, plural, spans_width, stat_spans, truncate,
-};
+use super::{Hints, empty_state, highlight, module_list, panel, spans_width, stat_spans, truncate};
 use crate::age::ago;
 use crate::app::{Checkout, DetailView, FileView, Focus, Origin, Selection};
 use crate::git::Target;
 use crate::git::diff::{FileDiff, LineKind};
 use crate::highlight::{Highlighter, sanitize};
+use crate::labels::plural;
 use crate::theme;
 
 /// Footer hints for the detail view.

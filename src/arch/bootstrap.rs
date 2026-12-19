@@ -2,7 +2,7 @@
 //!
 //! [`skeleton`] infers one offline from the files alone: components from
 //! the top-level modules (split further while one of them holds most of
-//! the code), with no rules. [`refine`] then asks the explaining agent,
+//! the code), with no rules. [`Survey::refine`] then asks the explaining agent,
 //! read-only, once: it gets the skeleton, the real dependency graph, the
 //! main public items of each component and the README and agent notes, and
 //! answers with roles, flows, boundaries, invariants and decisions.
@@ -13,11 +13,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::Deserialize;
 
 use super::check::{CheckReport, Checker};
 use super::model::{ArchModel, Boundary, Component, Decision, Flow, Invariant, Matcher, literal};
+use super::{RepoFiles, Settings};
 use crate::ast::{self, FileFacts};
 use crate::explain::agent::{self, Access, Groups};
 use crate::explain::{Explainer, extract_json, snippet};
@@ -80,7 +82,8 @@ fn sub_key(key: &str, path: &str) -> String {
 
 /// A model inferred from the files alone: components from the modules at
 /// `depth` (see [`module_of`]), the largest split while it holds most of
-/// the code. It has no rules; [`refine`] adds them.
+/// the code. It has no rules; [`Survey::refine`] adds
+/// them.
 #[must_use]
 pub fn skeleton(files: &[(String, FileFacts)], depth: usize) -> ArchModel {
     let base = ArchModel::default();
@@ -249,23 +252,11 @@ pub fn prompt(
         if left == 0 {
             break;
         }
-        let cut = cut_at(text, left);
+        let cut = super::cut_at(text, left);
         left -= cut.len();
         let _ = write!(out, "\n# {name}\n\n{cut}\n");
     }
     out
-}
-
-/// At most `max` bytes of `text`, cut at a character boundary.
-fn cut_at(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// The documents an agent reads first, from the repository: README and
@@ -585,6 +576,7 @@ pub fn from_agent(
     }
     rules(&raw, &names, repo, &mut model);
     settle(&mut model, repo, files);
+    let model = model.cleaned();
     model.validate().map_err(|e| e.to_string())?;
     Ok(model)
 }
@@ -616,13 +608,61 @@ fn settle(model: &mut ArchModel, repo: &ast::Repo, files: &[(String, FileFacts)]
     model.boundaries.retain(|b| !broken.contains(&b.id));
 }
 
+/// A repository read to make a model for it: the one path `vert arch init`
+/// and the Arch tab share.
+#[derive(Debug)]
+pub struct Survey {
+    /// The repository's syntax reader.
+    pub repo: ast::Repo,
+    /// What was read of it, with the default ignore list.
+    pub read: RepoFiles,
+    /// The model the files alone suggest.
+    pub skeleton: ArchModel,
+}
+
+impl Survey {
+    /// Reads the repository at `root` and infers its [`skeleton`].
+    ///
+    /// # Errors
+    /// A message when it holds no code vert understands.
+    pub fn of(root: &Path, settings: &Settings) -> Result<Self, String> {
+        let repo = ast::Repo::new(root);
+        let read = super::read_repo(&repo, root, &super::default_ignores()?, settings.max_files);
+        let skeleton = skeleton(&read.files, settings.depth);
+        if skeleton.components.is_empty() {
+            return Err("found no Rust, TypeScript or Go files to model".to_owned());
+        }
+        Ok(Self {
+            repo,
+            read,
+            skeleton,
+        })
+    }
+
+    /// The model `explainer`'s agent makes of it, asked once and
+    /// read-only; [`from_agent`] checks its answer.
+    ///
+    /// # Errors
+    /// A message for the user when the agent fails or its answer can't be
+    /// used.
+    pub fn refine(&self, explainer: &Explainer, groups: &Groups) -> Result<ArchModel, String> {
+        refine(
+            explainer,
+            &self.repo,
+            &self.skeleton,
+            &self.read.files,
+            groups,
+        )
+    }
+}
+
 /// Asks `explainer`'s agent, read-only and in the repository, to refine
 /// `skeleton` (see [`prompt`]), and checks its answer ([`from_agent`]).
 /// Documents are budgeted by `--explain-max-diff-kb`.
 ///
 /// # Errors
 /// A message for the user when the agent fails or its answer can't be used.
-pub fn refine(
+fn refine(
     explainer: &Explainer,
     repo: &ast::Repo,
     skeleton: &ArchModel,
@@ -879,7 +919,7 @@ mod tests {
         );
         let none = prompt(&ArchModel::default(), &[], &CheckReport::default(), &[], 0);
         assert!(none.contains("(none found)"));
-        assert_eq!(cut_at("héllo", 2), "h");
+        assert_eq!(crate::arch::cut_at("héllo", 2), "h");
     }
 
     #[test]

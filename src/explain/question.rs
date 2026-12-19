@@ -489,6 +489,7 @@ mod tests {
             unexplained: Vec::new(),
             dropped: 0,
             questions: Vec::new(),
+            ..Explanation::default()
         }
     }
 
@@ -741,12 +742,12 @@ mod tests {
             ..ex.clone()
         };
         let fresh = explains
-            .explain(&entry(), &files, dir.path(), true, &groups)
+            .explain((&entry(), &files, None), dir.path(), true, &groups)
             .expect("explained");
         assert_eq!(fresh.explanation.questions.len(), 3);
         assert_eq!(fresh.explanation.questions[1], second);
         let cached = explains
-            .explain(&entry(), &files, dir.path(), false, &groups)
+            .explain((&entry(), &files, None), dir.path(), false, &groups)
             .expect("explained");
         assert!(cached.cached);
         assert_eq!(cached.explanation.questions.len(), 3);

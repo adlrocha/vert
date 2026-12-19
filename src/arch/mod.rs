@@ -6,12 +6,16 @@
 //! `.vert/arch.toml`; a repository without one gets a model vert infers
 //! ([`bootstrap`]) and keeps in its cache ([`cache`]). [`check`] holds the
 //! code to the model deterministically, from the facts [`crate::ast`]
-//! reads, and [`cli`] runs it as `vert check` and `vert arch`.
+//! reads, and [`cli`] runs it as `vert check` and `vert arch`. [`guard`]
+//! checks one change, for its badge and its explanation, and [`ask`] puts
+//! questions about the model to the user's agent.
 
+pub mod ask;
 pub mod bootstrap;
 pub mod cache;
 pub mod check;
 pub mod cli;
+pub mod guard;
 pub mod model;
 
 use std::path::{Path, PathBuf};
@@ -139,6 +143,24 @@ pub struct Analysis {
     pub report: CheckReport,
     /// Every file read, with its facts.
     pub files: Vec<(String, FileFacts)>,
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+///
+/// ```
+/// assert_eq!(vert::arch::cut_at("héllo", 2), "h");
+/// assert_eq!(vert::arch::cut_at("hi", 9), "hi");
+/// ```
+#[must_use]
+pub fn cut_at(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// What [`read_repo`] read of a repository.

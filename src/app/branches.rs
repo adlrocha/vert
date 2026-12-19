@@ -122,7 +122,7 @@ impl Row<'_> {
     }
 
     /// The name this row goes by: a branch or pull request head. A checkout's
-    /// directory name is matched separately, in [`named_like`].
+    /// directory name is matched separately, in `named_like`.
     #[must_use]
     pub fn name(&self) -> &str {
         match (self.branch, self.pull) {
@@ -413,7 +413,10 @@ impl App {
     /// lines of work it needs have loaded.
     pub(super) fn start_at(&mut self, start: Start) -> Vec<Effect> {
         self.branches.start = Some(start);
-        self.enter_branches()
+        let mut effects = self.enter_branches();
+        // `vert pr`/`vert branch` skip `open_tab`: the model is read here.
+        effects.extend(self.refresh_arch());
+        effects
     }
 
     /// Opens the line of work asked for on start, once enough has loaded to
@@ -548,12 +551,16 @@ impl App {
             Ok(list) => {
                 let selected = self.branches.selected_key();
                 let stale = list != self.branches.list || self.branches.overlaps.unchecked > 0;
+                self.recheck_linked(&list.branches);
                 self.branches.list = list;
                 self.branches.loaded = true;
                 self.branches.error = None;
                 self.branches.reselect(selected.as_deref());
+                self.refresh_activity();
                 effects.extend(self.refresh_open_detail());
                 effects.extend(self.reload_files(true));
+                // Branch tips and worktrees that moved get new badges.
+                effects.extend(self.request_badges(false));
                 if stale {
                     effects.extend(self.request_overlaps());
                 }
@@ -1588,7 +1595,11 @@ mod tests {
         let mut app = app(true);
         let effects = app.update(Msg::Start(start));
         assert_eq!(app.tab, Tab::Branches);
-        assert_eq!(effects, [Effect::LoadBranches, Effect::LoadPulls]);
+        assert_eq!(
+            effects,
+            [Effect::LoadBranches, Effect::LoadPulls, Effect::LoadModel],
+            "the model is read on this path too"
+        );
         (app, effects)
     }
 
@@ -1718,7 +1729,7 @@ mod tests {
         let mut offline = app(false);
         assert_eq!(
             offline.update(Msg::Start(Start::Pull(3))),
-            [Effect::LoadBranches]
+            [Effect::LoadBranches, Effect::LoadModel]
         );
         assert_eq!(
             diffs(&offline.update(Msg::Branches(Ok(the_list())))),
