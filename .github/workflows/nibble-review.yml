@@ -36,7 +36,7 @@ jobs:
       group: nibble-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}
       cancel-in-progress: true
     steps:
-      # v1.3.1 — full SHA so a moved tag can never change what runs with the write token and model key. Bump deliberately.
+      # Full SHA, so a moved tag can never change what runs with the write token and model key. Bump deliberately.
       - uses: adlrocha/nibble-review@13bafea26c187e1dfd961db91c4eb6724518a328 # v1.4.0
         with:
           land: "true"

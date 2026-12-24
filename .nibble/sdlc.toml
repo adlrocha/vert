@@ -22,8 +22,12 @@ run = "cargo fmt --check"
 
 [[check.step]]
 name = "clippy"
-run = "cargo clippy --all-targets -- -D warnings"
+run = "cargo clippy --locked --all-targets -- -D warnings"
 
 [[check.step]]
 name = "cargo test"
-run = "cargo test"
+run = "cargo test --locked"
+
+[[check.step]]
+name = "installer"
+run = "tests/install_test.sh"
