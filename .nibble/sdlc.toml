@@ -40,3 +40,4 @@ after = ["cargo test"]
 [[check.step]]
 name = "installer"
 run = "tests/install_test.sh"
+after = ["vert rules"]
