@@ -1,4 +1,5 @@
-# Read by nibble-review from the default branch, and by `nibble land` and `nibble sdlc`.
+# `[land]` is read from the default branch by nibble-review, `nibble land` and `nibble sdlc`.
+# `[check]` is read from your checkout by `nibble check`.
 # `nibble sdlc runbook` explains every setting. `mode = "off"` stops land here.
 [land]
 mode = "enforce"
@@ -9,3 +10,33 @@ always_human = [".nibble/risk.md", "install.sh", "src/explain/agent.rs", "src/ex
 
 [land.ask_when]
 authority = "It widens what a coding agent may read, edit, or run, or what vert commits"
+
+# Checks `nibble check` runs before a push, beside a local nibble-review.
+# Mirror what CI requires. Steps run at the same time unless `after` names earlier ones.
+# The cargo steps share a build folder, so they take turns. CI pins its Rust version and has the last word.
+[check]
+# Tried when the first model gives no review. The action's own default.
+review_fallback_model = "opencode-go/minimax-m3"
+
+[[check.step]]
+name = "cargo fmt"
+run = "cargo fmt --check"
+
+[[check.step]]
+name = "clippy"
+run = "cargo clippy --locked --all-targets -- -D warnings"
+
+[[check.step]]
+name = "cargo test"
+run = "cargo test --locked"
+after = ["clippy"]
+
+# CI does not run this one; AGENTS.md asks for it.
+[[check.step]]
+name = "vert rules"
+run = "cargo run --locked -- check --strict"
+after = ["cargo test"]
+
+[[check.step]]
+name = "installer"
+run = "tests/install_test.sh"
