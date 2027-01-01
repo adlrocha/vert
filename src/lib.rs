@@ -19,6 +19,7 @@ pub mod highlight;
 pub mod hotspots;
 pub mod jobs;
 pub mod labels;
+pub mod pulls;
 pub mod search;
 pub mod theme;
 pub mod ui;

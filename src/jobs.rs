@@ -643,7 +643,9 @@ fn fix(ctx: &Context, id: u64, root: Option<&Path>, request: &crate::fix::Reques
 }
 
 /// Open pull requests of the repository `origin` points at.
-fn open_pulls(ctx: &Context) -> Result<(String, Vec<crate::github::PullRequest>), PullsError> {
+pub(crate) fn open_pulls(
+    ctx: &Context,
+) -> Result<(String, Vec<crate::github::PullRequest>), PullsError> {
     let (client, slug, gh) = ctx.github()?;
     client
         .open_pulls(&slug, gh.max_prs)
@@ -652,6 +654,77 @@ fn open_pulls(ctx: &Context) -> Result<(String, Vec<crate::github::PullRequest>)
             ctx.rejected(&e);
             e.into()
         })
+}
+
+/// A pull request read whole: what GitHub says of it and its diff.
+#[derive(Debug)]
+pub(crate) struct PullChange {
+    /// `owner/name` of the repository.
+    pub repository: String,
+    /// The pull request.
+    pub pull: github::PullDetail,
+    /// Its diff, at `pull`'s head commit.
+    pub files: Vec<git::diff::FileDiff>,
+    /// The checkout that has its head commit checked out, if one does.
+    pub checkout: Option<PathBuf>,
+}
+
+/// How often a pull request pushed to while it was read is read again.
+const PULL_READS: usize = 3;
+
+/// Reads pull request `number` and its diff, both at the same head commit.
+pub(crate) fn pull_change(ctx: &Context, number: u64) -> Result<PullChange, String> {
+    let (client, slug, _) = ctx.github().map_err(refusal)?;
+    let failed = |e: GhError| {
+        ctx.rejected(&e);
+        e.to_string()
+    };
+    let mut pull = client.pull(&slug, number).map_err(failed)?;
+    for _ in 0..PULL_READS {
+        let text = client.pull_diff(&slug, number).map_err(failed)?;
+        // GitHub's diff doesn't say which commit it is of.
+        let after = client.pull(&slug, number).map_err(failed)?;
+        let settled = after.pull.head_sha == pull.pull.head_sha;
+        pull = after;
+        if settled {
+            return Ok(PullChange {
+                repository: slug.to_string(),
+                files: git::diff::parse(&text).map_err(|e| describe(&e))?,
+                checkout: checkout_at(&ctx.workdir, &pull.pull.head_sha),
+                pull,
+            });
+        }
+    }
+    Err(format!("#{number} keeps changing; try again in a moment"))
+}
+
+/// The checkout of the repository at `dir` whose `HEAD` is commit `sha`.
+fn checkout_at(dir: &Path, sha: &str) -> Option<PathBuf> {
+    let repo = git::open(dir).ok()?;
+    let main = git::open(repo.commondir())
+        .ok()
+        .and_then(|main| git::workdir(&main).ok());
+    let linked = repo.worktrees().ok()?;
+    linked
+        .iter()
+        .flatten()
+        .flatten()
+        .filter_map(|name| Some(repo.find_worktree(name).ok()?.path().to_path_buf()))
+        .chain(main)
+        .find(|path| {
+            git::open(path)
+                .ok()
+                .and_then(|r| r.head().ok()?.target())
+                .is_some_and(|head| head.to_string() == sha)
+        })
+}
+
+/// Why GitHub couldn't be read, for people.
+pub(crate) fn refusal(e: PullsError) -> String {
+    match e {
+        PullsError::NoToken => "no GitHub token: set GH_TOKEN or run `gh auth login`".to_owned(),
+        PullsError::Unsupported(why) | PullsError::Failed(why) => why,
+    }
 }
 
 /// What the latest commit of vert's own `main` means for this build. The
@@ -707,12 +780,7 @@ fn write_update_cache(path: &Path, now: i64, tip: &github::Tip) {
 /// whose entry then gains the changed files.
 fn load_diff(entry: &mut Entry, ctx: &Context) -> Result<Vec<git::diff::FileDiff>, String> {
     if let Target::PullRequest(number) = entry.target {
-        let (client, slug, _) = ctx.github().map_err(|e| match e {
-            PullsError::NoToken => {
-                "no GitHub token: set GH_TOKEN or run `gh auth login`".to_owned()
-            }
-            PullsError::Unsupported(why) | PullsError::Failed(why) => why,
-        })?;
+        let (client, slug, _) = ctx.github().map_err(refusal)?;
         let text = client.pull_diff(&slug, number).map_err(|e| {
             ctx.rejected(&e);
             e.to_string()
@@ -1175,6 +1243,10 @@ mod tests {
             author: "claude".to_owned(),
             draft: false,
             head: "agent/n".to_owned(),
+            head_sha: "a1b2c3d".to_owned(),
+            base: "main".to_owned(),
+            url: String::new(),
+            review: None,
             fork: false,
             updated: 5,
             added: 1,

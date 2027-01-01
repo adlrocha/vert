@@ -2,13 +2,14 @@
 //!
 //! This binary is thin glue: terminal setup, the input thread, the event
 //! loop and the external editor, plus handing `vert check` and `vert arch`
-//! to [`vert::arch::cli::run`] before any of that. State lives in
+//! to [`vert::arch::cli::run`], and `vert prs` and `vert pr --json` to
+//! [`vert::pulls::run`], before any of that. State lives in
 //! [`vert::app`] and I/O in [`vert::jobs`].
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ const PARK_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
     let config = Config::parse();
-    if let Some(code) = vert::arch::cli::run(&config) {
+    if let Some(code) = vert::arch::cli::run(&config).or_else(|| vert::pulls::run(&config)) {
         return code;
     }
     match run(&config) {
@@ -120,29 +121,12 @@ fn run(config: &Config) -> Result<()> {
     }
 
     let mut rt = Runtime {
-        jobs: jobs::Context {
+        jobs: config.jobs_context(
             workdir,
             labeler,
-            commit_limit: config.commit_limit(),
-            search_limit: config.search_limit(),
-            max_file_bytes: config.max_file_bytes(),
-            search_generation: Arc::new(AtomicU64::new(0)),
-            commit_cache: Arc::default(),
-            base: config.base.clone(),
-            branch_limit: config.branch_limit(),
-            branch_cache: Arc::default(),
-            overlap_ignore: config.overlap_ignore.clone(),
-            max_overlap_checks: config.max_overlap_checks(),
-            overlap_cache: Arc::default(),
-            github: config.github(),
-            update: config.update(),
-            tokens: jobs::TokenSource::default(),
-            token: Arc::default(),
-            explain: explainer.ok(),
-            fix: fixer.ok(),
-            agents: vert::explain::agent::Groups::default(),
-            arch: config.arch_settings(),
-        },
+            (explainer.ok(), fixer.ok()),
+            vert::explain::agent::Groups::default(),
+        ),
         tx: tx.clone(),
         gate: Arc::new(InputGate::default()),
     };

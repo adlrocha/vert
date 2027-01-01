@@ -55,7 +55,8 @@ pub enum ParseError {
 }
 
 /// How a diagram element relates to the change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Change {
     /// New in this change.
     Added,
@@ -80,7 +81,7 @@ impl From<String> for Change {
 }
 
 /// A pointer from a claim to the code it is about.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Ref {
     /// Path of the changed file.
     pub path: String,
@@ -91,7 +92,7 @@ pub struct Ref {
 }
 
 /// One step of the reading order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Step {
     /// Short title.
     pub title: String,
@@ -102,7 +103,7 @@ pub struct Step {
 }
 
 /// A box in the diagram.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Node {
     /// Name shown.
     pub label: String,
@@ -113,7 +114,7 @@ pub struct Node {
 }
 
 /// An arrow in the diagram.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Edge {
     /// Index of the source node.
     pub from: usize,
@@ -126,7 +127,7 @@ pub struct Edge {
 }
 
 /// A small picture of the change: components, states, a flow or data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Diagram {
     /// What the picture shows, in the agent's words (`components`, `states`, …).
     pub kind: String,
@@ -139,7 +140,7 @@ pub struct Diagram {
 }
 
 /// Something a reviewer should double-check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Note {
     /// What to check and why.
     pub text: String,
@@ -148,7 +149,8 @@ pub struct Note {
 }
 
 /// What part of the system a behaviour lives in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BehaviorKind {
     /// A public interface: functions, endpoints, commands.
     Api,
@@ -194,7 +196,7 @@ impl From<&str> for BehaviorKind {
 }
 
 /// Something the program does differently after the change.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Behavior {
     /// Short title.
     pub title: String,
@@ -211,7 +213,8 @@ pub struct Behavior {
 }
 
 /// How a change stands against an invariant.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InvariantStatus {
     /// The change keeps it.
     Holds,
@@ -250,7 +253,7 @@ impl InvariantStatus {
 }
 
 /// The agent's judgement of the change against one invariant.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct InvariantCheck {
     /// The invariant's id.
     pub id: String,
@@ -265,7 +268,7 @@ pub struct InvariantCheck {
 }
 
 /// An agent's explanation of a change, checked against the change's diff.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Explanation {
     /// What the change is for and how it gets there.
     pub intent: String,
@@ -281,6 +284,7 @@ pub struct Explanation {
     pub dropped: usize,
     /// Follow-up questions about the change and their answers, oldest
     /// first (see [`question`]).
+    #[serde(skip)]
     pub questions: Vec<question::Question>,
     /// What the program does differently.
     pub behaviors: Vec<Behavior>,
@@ -293,12 +297,15 @@ pub struct Explanation {
     pub untested_behaviors: usize,
     /// The deterministic check of the change, shown above the agent's
     /// words (see [`Explanation::ground`]).
+    #[serde(skip)]
     pub guard: Option<Box<Guard>>,
     /// Public items the change added, removed or changed that nothing in
     /// the answer points at.
+    #[serde(skip)]
     pub unaccounted_symbols: Vec<(String, Symbol)>,
     /// New dependencies between components that nothing in the answer
     /// points at.
+    #[serde(skip)]
     pub unaccounted_edges: Vec<EdgeFact>,
 }
 
