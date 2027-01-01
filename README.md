@@ -156,6 +156,8 @@ From a clone you can also run `./install.sh --source .` or `cargo install --path
 vert                    # the repository containing the current directory
 vert ~/code/app         # or any path inside a repository
 vert pr 42              # open pull request #42's diff
+vert pr 42 --json       # print it as JSON, for other programs (--explain adds the explanation)
+vert prs                # list the open pull requests (--json for other programs)
 vert branch agent/auth  # open a branch or worktree's diff
 vert check              # hold the code to .vert/arch.toml (exit 1 on a violation)
 vert arch init          # write a first .vert/arch.toml
@@ -209,6 +211,31 @@ or pushes; the only writes to your repository are committing a fix's edits
 unauthenticated request a day to `api.github.com` for its own latest commit —
 no account, token or repository data involved — which is what powers the
 update notice. `--no-network` turns all GitHub access off.
+
+#### JSON output
+
+`vert prs --json` and `vert pr 42 --json` print what vert knows without
+opening the terminal UI, so other programs can show it. Both print one
+object with a `version` (now `1`, raised when a field changes meaning or goes
+away) and the `repository` (`owner/name`):
+
+- `vert prs --json` adds `total`, how many pull requests are open, and
+  `pulls`, the `--max-prs` most recently updated ones (50 by default, at most
+  100). Each has `number`, `title`, `author`, `draft`, `head` and `base` (the
+  branches), `head_sha`, `url`, `fork`, `updated` (Unix seconds), `added` and
+  `removed` (lines), `checks` (`passing`, `failing`, `pending` or null) and
+  `review` (`approved`, `changes_requested`, `required` or null).
+- `vert pr 42 --json` adds `pull` (the same fields with `body` and `state`)
+  and `files`, each with its `hunks` and their numbered lines. The diff is
+  always the one of `head_sha`.
+- `vert pr 42 --json --explain` also runs the coding agent, or reads its
+  saved answer, and adds `explanation`: the agent's answer, with `agent` (its
+  name, or null) and `cached`. vert's own architecture check and the
+  follow-up questions are only in the terminal UI. `--fresh` asks the agent
+  again. The agent runs in the checkout that has the pull request's head
+  commit, else in the one given, with the same read-only access as `x`.
+
+A failure prints its reason on stderr and exits 1.
 
 ### Explanations
 
@@ -761,7 +788,8 @@ performs on worker threads. The binary (`main.rs`) is only terminal setup and
 the event loop, plus the effects that need the terminal or change what
 workers are handed: quitting, the editor, and switching the agent (`M`).
 Before the event loop starts, it hands `vert check` and `vert arch` to
-`arch::cli::run`, which runs without the terminal UI. This keeps all interaction logic testable without a terminal.
+`arch::cli::run`, and `vert prs` and `vert pr --json` to `pulls::run`, which
+run without the terminal UI. This keeps all interaction logic testable without a terminal.
 
 | Module      | Responsibility                                                   |
 | ----------- | ---------------------------------------------------------------- |

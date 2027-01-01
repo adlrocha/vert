@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -190,6 +191,25 @@ pub enum Open {
         number: u64,
         /// Any path inside the git repository.
         path: Option<PathBuf>,
+        /// Print the pull request and its diff as JSON instead of opening
+        /// vert.
+        #[arg(long)]
+        json: bool,
+        /// Add the coding agent's explanation to the JSON (read from
+        /// vert's cache when the agent already gave one for this diff).
+        #[arg(long, requires = "json")]
+        explain: bool,
+        /// Ask the agent again, even for a diff it already explained.
+        #[arg(long, requires = "explain")]
+        fresh: bool,
+    },
+    /// List the open pull requests.
+    Prs {
+        /// Any path inside the git repository.
+        path: Option<PathBuf>,
+        /// Print them as JSON, for other programs.
+        #[arg(long)]
+        json: bool,
     },
     /// Open a branch or worktree on the Branches tab: its uncommitted work,
     /// else what it adds since it left the base branch, else its pull request.
@@ -288,6 +308,7 @@ impl Config {
         match &self.open {
             Some(
                 Open::Pr { path: Some(p), .. }
+                | Open::Prs { path: Some(p), .. }
                 | Open::Branch { path: Some(p), .. }
                 | Open::Check(CheckArgs { path: Some(p), .. })
                 | Open::Arch {
@@ -306,7 +327,7 @@ impl Config {
     /// Explains why it can't be opened: a pull request needs GitHub.
     pub fn start(&self) -> Result<Option<Start>, String> {
         match &self.open {
-            None | Some(Open::Check(_) | Open::Arch { .. }) => Ok(None),
+            None | Some(Open::Check(_) | Open::Arch { .. } | Open::Prs { .. }) => Ok(None),
             Some(Open::Pr { .. }) if self.no_network => {
                 Err("`vert pr` reads the pull request from GitHub; drop --no-network".to_owned())
             }
@@ -504,6 +525,41 @@ impl Config {
             max_excerpt_bytes: self.max_diff_bytes(),
             commit: !self.no_fix_commit,
         })
+    }
+
+    /// What background jobs in `workdir` need: these settings, `agents` to
+    /// explain and to fix with, and the `groups` that track them running.
+    #[must_use]
+    pub fn jobs_context(
+        &self,
+        workdir: PathBuf,
+        labeler: Labeler,
+        (explain, fix): (Option<Explainer>, Option<Fixer>),
+        groups: agent::Groups,
+    ) -> crate::jobs::Context {
+        crate::jobs::Context {
+            workdir,
+            labeler,
+            commit_limit: self.commit_limit(),
+            search_limit: self.search_limit(),
+            max_file_bytes: self.max_file_bytes(),
+            search_generation: Arc::default(),
+            commit_cache: Arc::default(),
+            base: self.base.clone(),
+            branch_limit: self.branch_limit(),
+            branch_cache: Arc::default(),
+            overlap_ignore: self.overlap_ignore.clone(),
+            max_overlap_checks: self.max_overlap_checks(),
+            overlap_cache: Arc::default(),
+            github: self.github(),
+            update: self.update(),
+            tokens: crate::jobs::TokenSource::default(),
+            token: Arc::default(),
+            explain,
+            fix,
+            agents: groups,
+            arch: self.arch_settings(),
+        }
     }
 
     /// The model asked for, unless blank.

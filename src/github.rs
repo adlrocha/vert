@@ -7,7 +7,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The remote whose GitHub repository vert lists pull requests for.
@@ -214,7 +214,8 @@ pub fn gh_token(program: &str, host: &str) -> Option<String> {
 }
 
 /// The combined state of a pull request's CI checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Checks {
     /// Every check passed.
     Passing,
@@ -237,8 +238,58 @@ impl Checks {
     }
 }
 
-/// An open pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What reviewers decided about a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Review {
+    /// Approved.
+    Approved,
+    /// Changes were requested.
+    ChangesRequested,
+    /// The repository requires a review that hasn't happened yet.
+    Required,
+}
+
+impl Review {
+    /// Maps a GitHub `PullRequestReviewDecision`, or `None` for one vert
+    /// does not know.
+    #[must_use]
+    pub fn from_decision(decision: &str) -> Option<Self> {
+        match decision {
+            "APPROVED" => Some(Self::Approved),
+            "CHANGES_REQUESTED" => Some(Self::ChangesRequested),
+            "REVIEW_REQUIRED" => Some(Self::Required),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a pull request still waits for a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all(serialize = "snake_case", deserialize = "SCREAMING_SNAKE_CASE"))]
+pub enum PullState {
+    /// Open.
+    Open,
+    /// Closed without merging.
+    Closed,
+    /// Merged.
+    Merged,
+}
+
+/// One pull request with what only its own page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PullDetail {
+    /// What the list shows of it.
+    #[serde(flatten)]
+    pub pull: PullRequest,
+    /// Description, as Markdown.
+    pub body: String,
+    /// Whether it is open, closed or merged.
+    pub state: PullState,
+}
+
+/// A pull request as a list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PullRequest {
     /// Pull request number.
     pub number: u64,
@@ -250,6 +301,12 @@ pub struct PullRequest {
     pub draft: bool,
     /// Head branch name.
     pub head: String,
+    /// Head commit id.
+    pub head_sha: String,
+    /// Name of the branch it merges into.
+    pub base: String,
+    /// Its page on GitHub.
+    pub url: String,
     /// Whether the head branch lives in a fork.
     pub fork: bool,
     /// Last update (Unix seconds).
@@ -260,6 +317,8 @@ pub struct PullRequest {
     pub removed: u64,
     /// CI checks on the head commit, or `None` when none have run.
     pub checks: Option<Checks>,
+    /// What reviewers decided, or `None` when no review is needed or given.
+    pub review: Option<Review>,
 }
 
 /// The head commit of a branch, as the update check reads it.
@@ -279,39 +338,74 @@ pub struct Client {
     token: Option<Token>,
 }
 
+/// The fields of a pull request the list shows.
+const PULL_FIELDS: &str = "fragment Fields on PullRequest {
+  number title url isDraft headRefName headRefOid baseRefName isCrossRepository
+  updatedAt additions deletions reviewDecision
+  author { login }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+}";
+
+/// The open pull requests of a repository, as many as were asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPulls {
+    /// How many are open, also those left out of `pulls`.
+    pub total: u64,
+    /// The most recently updated ones.
+    pub pulls: Vec<PullRequest>,
+}
+
 const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title isDraft headRefName isCrossRepository
-        updatedAt additions deletions
-        author { login }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-      }
+      totalCount
+      nodes { ...Fields }
     }
   }
 }";
 
+const PULL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { ...Fields body state }
+  }
+}";
+
 #[derive(Deserialize)]
-struct GraphQl {
-    data: Option<Data>,
+struct GraphQl<R> {
+    data: Option<Data<R>>,
     #[serde(default)]
     errors: Vec<Message>,
 }
 
 #[derive(Deserialize)]
-struct Data {
-    repository: Option<Repo>,
+struct Data<R> {
+    repository: Option<R>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Repo {
+struct PullsOf {
     pull_requests: Nodes,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullOf {
+    pull_request: Option<DetailNode>,
+}
+
+#[derive(Deserialize)]
+struct DetailNode {
+    #[serde(flatten)]
+    node: Node,
+    body: String,
+    state: PullState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Nodes {
+    total_count: u64,
     nodes: Vec<Node>,
 }
 
@@ -320,15 +414,45 @@ struct Nodes {
 struct Node {
     number: u64,
     title: String,
+    url: String,
     is_draft: bool,
     head_ref_name: String,
+    head_ref_oid: String,
+    base_ref_name: String,
     is_cross_repository: bool,
     updated_at: String,
     additions: u64,
     deletions: u64,
+    review_decision: Option<String>,
     author: Option<Login>,
     #[serde(default)]
     commits: Commits,
+}
+
+impl From<Node> for PullRequest {
+    fn from(n: Node) -> Self {
+        Self {
+            checks: n
+                .commits
+                .nodes
+                .last()
+                .and_then(|c| c.commit.status_check_rollup.as_ref())
+                .and_then(|r| Checks::from_state(&r.state)),
+            review: n.review_decision.as_deref().and_then(Review::from_decision),
+            number: n.number,
+            title: n.title,
+            author: n.author.map(|a| a.login).unwrap_or_default(),
+            draft: n.is_draft,
+            head: n.head_ref_name,
+            head_sha: n.head_ref_oid,
+            base: n.base_ref_name,
+            url: n.url,
+            fork: n.is_cross_repository,
+            updated: parse_time(&n.updated_at).unwrap_or(0),
+            added: n.additions,
+            removed: n.deletions,
+        }
+    }
 }
 
 /// The head commit, the only one asked for.
@@ -423,10 +547,50 @@ impl Client {
     ///
     /// # Errors
     /// Returns [`GhError`] when the request fails or GitHub refuses it.
-    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<Vec<PullRequest>, GhError> {
+    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<OpenPulls, GhError> {
+        let repo: PullsOf = self.query(
+            PULLS_QUERY,
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit}),
+            slug,
+        )?;
+        let Nodes { total_count, nodes } = repo.pull_requests;
+        Ok(OpenPulls {
+            total: total_count,
+            pulls: nodes.into_iter().map(PullRequest::from).collect(),
+        })
+    }
+
+    /// Pull request `number` of `slug`, whatever its state.
+    ///
+    /// # Errors
+    /// Returns [`GhError`] when the request fails, GitHub refuses it, or
+    /// there is no such pull request.
+    pub fn pull(&self, slug: &Slug, number: u64) -> Result<PullDetail, GhError> {
+        let repo: PullOf = self.query(
+            PULL_QUERY,
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "number": number}),
+            slug,
+        )?;
+        let found = repo
+            .pull_request
+            .ok_or_else(|| GhError::NotFound(format!("{slug}#{number}")))?;
+        Ok(PullDetail {
+            pull: found.node.into(),
+            body: found.body,
+            state: found.state,
+        })
+    }
+
+    /// Asks `query` about `slug`, answering with its `repository`.
+    fn query<R: serde::de::DeserializeOwned>(
+        &self,
+        query: &str,
+        variables: &serde_json::Value,
+        slug: &Slug,
+    ) -> Result<R, GhError> {
         let body = serde_json::json!({
-            "query": PULLS_QUERY,
-            "variables": {"owner": slug.owner, "name": slug.name, "first": limit},
+            "query": format!("{query}\n{PULL_FIELDS}"),
+            "variables": variables,
         });
         let text = self.request(
             self.agent.post(self.endpoint.graphql()),
@@ -434,37 +598,14 @@ impl Client {
             JSON_MEDIA_TYPE,
             slug,
         )?;
-        let reply: GraphQl =
+        let reply: GraphQl<R> =
             serde_json::from_str(&text).map_err(|e| GhError::Decode(e.to_string()))?;
-        let repo = reply.data.and_then(|d| d.repository);
-        let Some(repo) = repo else {
-            return Err(reply.errors.into_iter().next().map_or_else(
+        reply.data.and_then(|d| d.repository).ok_or_else(|| {
+            reply.errors.into_iter().next().map_or_else(
                 || GhError::NotFound(slug.to_string()),
                 |e| GhError::Decode(e.message),
-            ));
-        };
-        Ok(repo
-            .pull_requests
-            .nodes
-            .into_iter()
-            .map(|n| PullRequest {
-                checks: n
-                    .commits
-                    .nodes
-                    .last()
-                    .and_then(|c| c.commit.status_check_rollup.as_ref())
-                    .and_then(|r| Checks::from_state(&r.state)),
-                number: n.number,
-                title: n.title,
-                author: n.author.map(|a| a.login).unwrap_or_default(),
-                draft: n.is_draft,
-                head: n.head_ref_name,
-                fork: n.is_cross_repository,
-                updated: parse_time(&n.updated_at).unwrap_or(0),
-                added: n.additions,
-                removed: n.deletions,
-            })
-            .collect())
+            )
+        })
     }
 
     /// The unified diff of pull request `number`.
@@ -658,12 +799,14 @@ mod tests {
         )
     }
 
-    const PULLS_JSON: &str = r#"{"data":{"repository":{"pullRequests":{"nodes":[
-        {"number":7,"title":"Fix auth","isDraft":true,"headRefName":"agent/auth",
+    const PULLS_JSON: &str = r#"{"data":{"repository":{"pullRequests":{"totalCount":9,"nodes":[
+        {"number":7,"title":"Fix auth","url":"https://github.com/o/r/pull/7","isDraft":true,"headRefName":"agent/auth",
+         "headRefOid":"a1b2c3d","baseRefName":"main","reviewDecision":"CHANGES_REQUESTED",
          "isCrossRepository":false,"updatedAt":"2026-10-13T10:00:00Z",
          "additions":12,"deletions":3,"author":{"login":"claude"},
          "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
-        {"number":5,"title":"Ghost","isDraft":false,"headRefName":"x",
+        {"number":5,"title":"Ghost","url":"https://github.com/o/r/pull/5","isDraft":false,"headRefName":"x",
+         "headRefOid":"b2c3d4e","baseRefName":"dev","reviewDecision":null,
          "isCrossRepository":true,"updatedAt":"bad","additions":0,"deletions":0,
          "author":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]}}}}"#;
 
@@ -785,7 +928,8 @@ mod tests {
     #[test]
     fn lists_open_pulls() {
         let (url, requests) = serve(vec![(200, vec![], PULLS_JSON.to_owned())]);
-        let pulls = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        let OpenPulls { total, pulls } = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        assert_eq!(total, 9, "more are open than were asked for");
         assert_eq!(pulls.len(), 2);
         let first = &pulls[0];
         assert_eq!(first.number, 7);
@@ -797,6 +941,13 @@ mod tests {
             parse_time("2026-10-13T10:00:00Z").expect("t")
         );
         assert_eq!(first.head, "agent/auth");
+        assert_eq!(
+            (first.head_sha.as_str(), first.base.as_str()),
+            ("a1b2c3d", "main")
+        );
+        assert_eq!(first.url, "https://github.com/o/r/pull/7");
+        assert_eq!(first.review, Some(Review::ChangesRequested));
+        assert_eq!(pulls[1].review, None);
         assert_eq!(pulls[1].author, "");
         assert!(pulls[1].fork);
         assert_eq!(pulls[1].updated, 0);
@@ -883,6 +1034,35 @@ mod tests {
                 .expect_err("sso")
                 .to_string()
                 .contains("SSO")
+        );
+    }
+
+    #[test]
+    fn reads_one_pull_request() {
+        let found = r#"{"data":{"repository":{"pullRequest":{"number":7,"title":"Fix auth",
+            "url":"https://github.com/o/r/pull/7","isDraft":false,"headRefName":"agent/auth",
+            "headRefOid":"a1b2c3d","baseRefName":"main","isCrossRepository":false,
+            "updatedAt":"2026-10-13T10:00:00Z","additions":1,"deletions":2,
+            "reviewDecision":"APPROVED","author":{"login":"claude"},
+            "commits":{"nodes":[]},"body":"Why","state":"MERGED"}}}}"#;
+        let missing = r#"{"data":{"repository":{"pullRequest":null}},
+            "errors":[{"message":"Could not resolve to a PullRequest"}]}"#;
+        let (url, requests) = serve(vec![
+            (200, vec![], found.to_owned()),
+            (200, vec![], missing.to_owned()),
+        ]);
+        let c = client(&url);
+        let detail = c.pull(&slug(), 7).expect("pull");
+        assert_eq!(
+            (detail.body.as_str(), detail.state),
+            ("Why", PullState::Merged)
+        );
+        assert_eq!(detail.pull.review, Some(Review::Approved));
+        assert_eq!(detail.pull.head_sha, "a1b2c3d");
+        assert!(requests.recv().expect("request").contains("\"number\":7"));
+        assert_eq!(
+            c.pull(&slug(), 8),
+            Err(GhError::NotFound("o/r#8".to_owned()))
         );
     }
 

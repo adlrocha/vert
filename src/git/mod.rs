@@ -147,7 +147,8 @@ pub enum Target {
 }
 
 /// The status of a changed file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     /// New file.
     Added,
@@ -182,7 +183,7 @@ impl FileStatus {
 }
 
 /// Per-file statistics of a change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FileStat {
     /// Current path (the old path for deletions), `/`-separated.
     pub path: String,

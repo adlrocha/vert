@@ -314,7 +314,7 @@ struct InitFlags {
 /// # Errors
 /// A message when the signal handler can't be installed.
 #[cfg(unix)]
-fn stop_on_signal(groups: &Groups) -> Result<signal_hook::iterator::Handle, String> {
+pub(crate) fn stop_on_signal(groups: &Groups) -> Result<signal_hook::iterator::Handle, String> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
         .map_err(|e| format!("can't watch for Ctrl-C: {e}"))?;

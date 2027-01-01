@@ -1,11 +1,13 @@
 //! Structured, line-level diffs for the detail view.
 
 use git2::{Diff, Repository};
+use serde::Serialize;
 
 use super::{Context, FileStat, GitError, Target, delta_stat, diff_to_workdir, make_diff};
 
 /// The role of a line in a hunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LineKind {
     /// Unchanged context.
     Context,
@@ -16,7 +18,7 @@ pub enum LineKind {
 }
 
 /// A single diff line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     /// Role of the line.
     pub kind: LineKind,
@@ -41,7 +43,7 @@ impl DiffLine {
 }
 
 /// A contiguous block of changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hunk {
     /// The `@@ … @@` header, including any function context.
     pub header: String,
@@ -97,9 +99,10 @@ impl Hunk {
 }
 
 /// The diff of one file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileDiff {
     /// File statistics.
+    #[serde(flatten)]
     pub stat: FileStat,
     /// Hunks (empty for binary files).
     pub hunks: Vec<Hunk>,
