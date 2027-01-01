@@ -346,9 +346,19 @@ const PULL_FIELDS: &str = "fragment Fields on PullRequest {
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 }";
 
+/// The open pull requests of a repository, as many as were asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPulls {
+    /// How many are open, also those left out of `pulls`.
+    pub total: u64,
+    /// The most recently updated ones.
+    pub pulls: Vec<PullRequest>,
+}
+
 const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
       nodes { ...Fields }
     }
   }
@@ -393,7 +403,9 @@ struct DetailNode {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Nodes {
+    total_count: u64,
     nodes: Vec<Node>,
 }
 
@@ -535,18 +547,17 @@ impl Client {
     ///
     /// # Errors
     /// Returns [`GhError`] when the request fails or GitHub refuses it.
-    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<Vec<PullRequest>, GhError> {
+    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<OpenPulls, GhError> {
         let repo: PullsOf = self.query(
             PULLS_QUERY,
             &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit}),
             slug,
         )?;
-        Ok(repo
-            .pull_requests
-            .nodes
-            .into_iter()
-            .map(PullRequest::from)
-            .collect())
+        let Nodes { total_count, nodes } = repo.pull_requests;
+        Ok(OpenPulls {
+            total: total_count,
+            pulls: nodes.into_iter().map(PullRequest::from).collect(),
+        })
     }
 
     /// Pull request `number` of `slug`, whatever its state.
@@ -788,7 +799,7 @@ mod tests {
         )
     }
 
-    const PULLS_JSON: &str = r#"{"data":{"repository":{"pullRequests":{"nodes":[
+    const PULLS_JSON: &str = r#"{"data":{"repository":{"pullRequests":{"totalCount":9,"nodes":[
         {"number":7,"title":"Fix auth","url":"https://github.com/o/r/pull/7","isDraft":true,"headRefName":"agent/auth",
          "headRefOid":"a1b2c3d","baseRefName":"main","reviewDecision":"CHANGES_REQUESTED",
          "isCrossRepository":false,"updatedAt":"2026-10-13T10:00:00Z",
@@ -917,7 +928,8 @@ mod tests {
     #[test]
     fn lists_open_pulls() {
         let (url, requests) = serve(vec![(200, vec![], PULLS_JSON.to_owned())]);
-        let pulls = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        let OpenPulls { total, pulls } = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        assert_eq!(total, 9, "more are open than were asked for");
         assert_eq!(pulls.len(), 2);
         let first = &pulls[0];
         assert_eq!(first.number, 7);

@@ -201,15 +201,11 @@ struct Head {
     branch: Option<String>,
 }
 
-/// The main checkout plus every valid linked worktree, the current one first.
-fn list_worktrees(
-    repo: &Repository,
-    opts: Options<'_>,
-) -> Result<Vec<(Worktree, Option<Head>)>, GitError> {
-    let current = canonical(&super::workdir(repo)?);
+/// The main checkout, if the repository has one, and every valid linked
+/// worktree, each with whether it is the main one.
+fn checkouts(repo: &Repository) -> Result<Vec<(Repository, bool)>, GitError> {
     let main = Repository::open(repo.commondir()).ctx("open the main checkout")?;
-    // (repository, whether it is the main checkout)
-    let mut checkouts: Vec<(Repository, bool)> = Vec::new();
+    let mut checkouts = Vec::new();
     if main.workdir().is_some() {
         checkouts.push((main, true));
     }
@@ -225,6 +221,27 @@ fn list_worktrees(
             checkouts.push((r, false));
         }
     }
+    Ok(checkouts)
+}
+
+/// Where commit `sha` is checked out: the first checkout whose `HEAD` it is.
+#[must_use]
+pub fn checkout_of(repo: &Repository, sha: &str) -> Option<PathBuf> {
+    let wanted = Oid::from_str(sha).ok()?;
+    checkouts(repo)
+        .ok()?
+        .iter()
+        .find(|(r, _)| r.head().is_ok_and(|head| head.target() == Some(wanted)))
+        .and_then(|(r, _)| super::workdir(r).ok())
+}
+
+/// The main checkout plus every valid linked worktree, the current one first.
+fn list_worktrees(
+    repo: &Repository,
+    opts: Options<'_>,
+) -> Result<Vec<(Worktree, Option<Head>)>, GitError> {
+    let current = canonical(&super::workdir(repo)?);
+    let checkouts = checkouts(repo)?;
     let mut out = checkouts
         .iter()
         .map(|(r, is_main)| {

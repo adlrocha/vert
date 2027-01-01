@@ -292,7 +292,7 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::ReloadDiff { reload, entry } => reload_message(reload, entry, ctx),
         Effect::LoadBranches => Msg::Branches(load_branches(ctx)),
         Effect::LoadOverlaps(list) => Msg::Overlaps(find_overlaps(&list, ctx)),
-        Effect::LoadPulls => Msg::Pulls(open_pulls(ctx)),
+        Effect::LoadPulls => Msg::Pulls(open_pulls(ctx).map(|(slug, open)| (slug, open.pulls))),
         Effect::Explain {
             key,
             entry,
@@ -643,9 +643,7 @@ fn fix(ctx: &Context, id: u64, root: Option<&Path>, request: &crate::fix::Reques
 }
 
 /// Open pull requests of the repository `origin` points at.
-pub(crate) fn open_pulls(
-    ctx: &Context,
-) -> Result<(String, Vec<crate::github::PullRequest>), PullsError> {
+pub(crate) fn open_pulls(ctx: &Context) -> Result<(String, github::OpenPulls), PullsError> {
     let (client, slug, gh) = ctx.github()?;
     client
         .open_pulls(&slug, gh.max_prs)
@@ -690,33 +688,14 @@ pub(crate) fn pull_change(ctx: &Context, number: u64) -> Result<PullChange, Stri
             return Ok(PullChange {
                 repository: slug.to_string(),
                 files: git::diff::parse(&text).map_err(|e| describe(&e))?,
-                checkout: checkout_at(&ctx.workdir, &pull.pull.head_sha),
+                checkout: git::open(&ctx.workdir)
+                    .ok()
+                    .and_then(|repo| git::branches::checkout_of(&repo, &pull.pull.head_sha)),
                 pull,
             });
         }
     }
     Err(format!("#{number} keeps changing; try again in a moment"))
-}
-
-/// The checkout of the repository at `dir` whose `HEAD` is commit `sha`.
-fn checkout_at(dir: &Path, sha: &str) -> Option<PathBuf> {
-    let repo = git::open(dir).ok()?;
-    let main = git::open(repo.commondir())
-        .ok()
-        .and_then(|main| git::workdir(&main).ok());
-    let linked = repo.worktrees().ok()?;
-    linked
-        .iter()
-        .flatten()
-        .flatten()
-        .filter_map(|name| Some(repo.find_worktree(name).ok()?.path().to_path_buf()))
-        .chain(main)
-        .find(|path| {
-            git::open(path)
-                .ok()
-                .and_then(|r| r.head().ok()?.target())
-                .is_some_and(|head| head.to_string() == sha)
-        })
 }
 
 /// Why GitHub couldn't be read, for people.
@@ -1195,7 +1174,8 @@ mod tests {
             (
                 200,
                 vec![],
-                r#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#.to_owned(),
+                r#"{"data":{"repository":{"pullRequests":{"totalCount":9,"nodes":[]}}}}"#
+                    .to_owned(),
             ),
             (401, vec![], String::new()),
         ]);

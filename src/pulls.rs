@@ -12,11 +12,13 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use crate::app::{Effect, Msg, pull_entry};
+#[cfg(unix)]
+use crate::arch::cli::stop_on_signal;
 use crate::config::{Config, Open};
-use crate::explain::Explanation;
 use crate::explain::agent::Groups;
+use crate::explain::{Explainer, Explanation};
 use crate::git::{self, diff::FileDiff};
-use crate::github::{PullDetail, PullRequest};
+use crate::github::{OpenPulls, PullDetail, PullRequest};
 use crate::highlight::sanitize;
 use crate::jobs::{self, describe};
 
@@ -28,6 +30,8 @@ pub const VERSION: u32 = 1;
 struct PullList {
     version: u32,
     repository: String,
+    /// How many are open: more than `pulls` has when `--max-prs` cut it.
+    total: u64,
     pulls: Vec<PullRequest>,
 }
 
@@ -69,23 +73,14 @@ pub fn run(config: &Config) -> Option<ExitCode> {
 /// couldn't. `None` when `config` names none of these.
 pub fn execute(config: &Config, out: &mut dyn Write) -> Option<Result<(), String>> {
     let text = match &config.open {
-        Some(Open::Prs { json, .. }) => context(config).and_then(|ctx| list(&ctx, *json)),
+        Some(Open::Prs { json, .. }) => context(config, None).and_then(|ctx| list(&ctx, *json)),
         Some(Open::Pr {
             number,
             json: true,
             explain,
             fresh,
             ..
-        }) => context(config).and_then(|ctx| {
-            if *explain {
-                // Said before anything is fetched, and with the reason.
-                config.explainer(std::env::var_os("PATH").as_deref())?;
-            }
-            let shown = show(&ctx, *number, explain.then_some(*fresh));
-            // An agent that outlived its answer would work on unwatched.
-            ctx.agents.stop_all();
-            shown
-        }),
+        }) => pull(config, *number, explain.then_some(*fresh)),
         _ => return None,
     };
     Some(text.and_then(|text| {
@@ -95,12 +90,29 @@ pub fn execute(config: &Config, out: &mut dyn Write) -> Option<Result<(), String
     }))
 }
 
+/// `vert pr N --json`; `explain` as in [`show`].
+fn pull(config: &Config, number: u64, explain: Option<bool>) -> Result<String, String> {
+    // First, so that a missing agent is said before anything is fetched.
+    let explainer = explain
+        .map(|_| config.explainer(std::env::var_os("PATH").as_deref()))
+        .transpose()?;
+    let ctx = context(config, explainer)?;
+    #[cfg(unix)]
+    let watching = explain.map(|_| stop_on_signal(&ctx.agents)).transpose()?;
+    let shown = show(&ctx, number, explain);
+    #[cfg(unix)]
+    if let Some(watching) = watching {
+        watching.close();
+    }
+    ctx.agents.stop_all();
+    shown
+}
+
 /// What the jobs behind these commands need.
-fn context(config: &Config) -> Result<jobs::Context, String> {
+fn context(config: &Config, explainer: Option<Explainer>) -> Result<jobs::Context, String> {
     let labeler = config.labeler().map_err(|e| describe(&e))?;
     let repo = git::open(config.repo_path()).map_err(|e| describe(&e))?;
     let workdir = git::workdir(&repo).map_err(|e| describe(&e))?;
-    let explainer = config.explainer(std::env::var_os("PATH").as_deref()).ok();
     Ok(config.jobs_context(workdir, labeler, (explainer, None), Groups::default()))
 }
 
@@ -112,11 +124,12 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
 
 /// The open pull requests, as JSON or a line each.
 fn list(ctx: &jobs::Context, json: bool) -> Result<String, String> {
-    let (repository, pulls) = jobs::open_pulls(ctx).map_err(jobs::refusal)?;
+    let (repository, OpenPulls { total, pulls }) = jobs::open_pulls(ctx).map_err(jobs::refusal)?;
     if json {
         return to_json(&PullList {
             version: VERSION,
             repository,
+            total,
             pulls,
         });
     }
@@ -140,6 +153,9 @@ fn list(ctx: &jobs::Context, json: bool) -> Result<String, String> {
 /// saved answer.
 fn show(ctx: &jobs::Context, number: u64, explain: Option<bool>) -> Result<String, String> {
     let change = jobs::pull_change(ctx, number)?;
+    if explain.is_some() && change.files.is_empty() {
+        return Err("nothing to explain: the change is empty".to_owned());
+    }
     let explanation = explain
         .map(|fresh| explanation(ctx, &change, fresh))
         .transpose()?;
@@ -232,7 +248,8 @@ mod tests {
             "prs",
             path,
         ]);
-        let mut ctx = context(&config).expect("context");
+        let explainer = config.explainer(None).expect("the command");
+        let mut ctx = context(&config, Some(explainer)).expect("context");
         ctx.token = std::sync::Arc::new(std::sync::Mutex::new(Some(Token::new("tok"))));
         // Never the user's own cache.
         if let Some(ex) = ctx.explain.as_mut() {
@@ -249,7 +266,7 @@ mod tests {
     fn lists_pull_requests() {
         let t = repo();
         let body = format!(
-            r#"{{"data":{{"repository":{{"pullRequests":{{"nodes":[{{{}}}]}}}}}}}}"#,
+            r#"{{"data":{{"repository":{{"pullRequests":{{"totalCount":9,"nodes":[{{{}}}]}}}}}}}}"#,
             fields("abc")
         );
         let (url, _requests) = serve(vec![(200, vec![], body.clone()), (200, vec![], body)]);
@@ -257,6 +274,7 @@ mod tests {
         let out = json(&list(&ctx, true).expect("list"));
         assert_eq!(out["version"], 1);
         assert_eq!(out["repository"], "o/r");
+        assert_eq!(out["total"], 9, "says that the list is cut");
         let first = &out["pulls"][0];
         assert_eq!(first["number"], 3);
         assert_eq!(first["head"], "agent/n");
@@ -318,6 +336,15 @@ mod tests {
         assert_eq!(explained["cached"], false);
         assert_eq!(explained["steps"][0]["refs"][0]["path"], "n.txt");
         assert!(explained.get("guard").is_none());
+    }
+
+    #[test]
+    fn an_empty_change_is_not_explained() {
+        let t = repo();
+        let empty = || (200, vec![], String::new());
+        let (url, _requests) = serve(vec![pull("abc"), empty(), pull("abc")]);
+        let refused = show(&online(&t, &url, "false"), 3, Some(false)).expect_err("refused");
+        assert_eq!(refused, "nothing to explain: the change is empty");
     }
 
     #[test]

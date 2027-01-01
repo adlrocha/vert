@@ -68,7 +68,7 @@ allow_components = ["app", "arch", "explain", "fix", "github", "jobs", "support"
 [components.pulls]
 paths = ["src/pulls.rs"]
 role = "vert prs and vert pr --json: pull requests, their diffs and explanations as JSON, for other programs"
-allow_components = ["app", "config", "explain", "git", "github", "jobs", "support"]
+allow_components = ["app", "arch", "config", "explain", "git", "github", "jobs", "support"]
 
 [components.watch]
 paths = ["src/watch.rs"]
