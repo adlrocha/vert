@@ -2147,6 +2147,9 @@ mod render_tests {
         use crate::labels::Size;
 
         let pr = |number: u64, head: &str, draft: bool, checks| PullRequest {
+            open_checks: Some(Vec::new()),
+            conflicts: None,
+            bot: false,
             number,
             title: format!("Pull request number {number}"),
             author: "claude".to_owned(),

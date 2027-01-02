@@ -282,6 +282,9 @@ mod tests {
         assert_eq!(first["base"], "main");
         assert_eq!(first["checks"], "passing");
         assert_eq!(first["review"], Value::Null);
+        assert_eq!(first["open_checks"], Value::Array(Vec::new()));
+        assert_eq!(first["conflicts"], Value::Null);
+        assert_eq!(first["bot"], false);
         assert_eq!(
             list(&ctx, false).expect("list"),
             "#3  agent/n  +1 −0  Add n\n"

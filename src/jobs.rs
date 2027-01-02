@@ -1218,6 +1218,9 @@ mod tests {
         ]);
         let c = online(&t, &url, Some("tok"));
         let pull = crate::github::PullRequest {
+            open_checks: Some(Vec::new()),
+            conflicts: None,
+            bot: false,
             number: 3,
             title: "Add n".to_owned(),
             author: "claude".to_owned(),
