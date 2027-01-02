@@ -15,7 +15,7 @@ use crate::explain::Explainer;
 use crate::fix::Fixer;
 use crate::git::Target;
 use crate::git::feed::Entry;
-use crate::github::{self, Client, Endpoint, GhError, PullsError, Slug};
+use crate::github::{self, ChecksRead, Client, Endpoint, GhError, PullsError, Slug};
 use crate::labels::Labeler;
 use crate::{age, editor, git, search};
 
@@ -292,7 +292,9 @@ pub fn run(effect: Effect, ctx: &Context) -> Option<Msg> {
         Effect::ReloadDiff { reload, entry } => reload_message(reload, entry, ctx),
         Effect::LoadBranches => Msg::Branches(load_branches(ctx)),
         Effect::LoadOverlaps(list) => Msg::Overlaps(find_overlaps(&list, ctx)),
-        Effect::LoadPulls => Msg::Pulls(open_pulls(ctx).map(|(slug, open)| (slug, open.pulls))),
+        Effect::LoadPulls => {
+            Msg::Pulls(open_pulls(ctx, ChecksRead::Summary).map(|(slug, open)| (slug, open.pulls)))
+        }
         Effect::Explain {
             key,
             entry,
@@ -643,10 +645,13 @@ fn fix(ctx: &Context, id: u64, root: Option<&Path>, request: &crate::fix::Reques
 }
 
 /// Open pull requests of the repository `origin` points at.
-pub(crate) fn open_pulls(ctx: &Context) -> Result<(String, github::OpenPulls), PullsError> {
+pub(crate) fn open_pulls(
+    ctx: &Context,
+    checks: ChecksRead,
+) -> Result<(String, github::OpenPulls), PullsError> {
     let (client, slug, gh) = ctx.github()?;
     client
-        .open_pulls(&slug, gh.max_prs)
+        .open_pulls(&slug, gh.max_prs, checks)
         .map(|pulls| (slug.to_string(), pulls))
         .map_err(|e| {
             ctx.rejected(&e);
@@ -1218,6 +1223,9 @@ mod tests {
         ]);
         let c = online(&t, &url, Some("tok"));
         let pull = crate::github::PullRequest {
+            open_checks: Some(Vec::new()),
+            conflicts: None,
+            bot: false,
             number: 3,
             title: "Add n".to_owned(),
             author: "claude".to_owned(),

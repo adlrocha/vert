@@ -223,8 +223,13 @@ away) and the `repository` (`owner/name`):
   `pulls`, the `--max-prs` most recently updated ones (50 by default, at most
   100). Each has `number`, `title`, `author`, `draft`, `head` and `base` (the
   branches), `head_sha`, `url`, `fork`, `updated` (Unix seconds), `added` and
-  `removed` (lines), `checks` (`passing`, `failing`, `pending` or null) and
-  `review` (`approved`, `changes_requested`, `required` or null).
+  `removed` (lines), `checks` (`passing`, `failing`, `pending` or null),
+  `open_checks` (each check that failed or still runs, with its `name`,
+  `failed` and `url` (null when it has none); null when there are more checks
+  than vert reads, or some your token may not read),
+  `conflicts` with the base (null while GitHub works it out), `bot` (whether
+  an app opened it) and `review` (`approved`, `changes_requested`, `required`
+  or null).
 - `vert pr 42 --json` adds `pull` (the same fields with `body` and `state`)
   and `files`, each with its `hunks` and their numbered lines. The diff is
   always the one of `head_sha`.

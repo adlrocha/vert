@@ -1313,6 +1313,9 @@ mod tests {
 
     fn pull(number: u64, head: &str, updated: i64) -> PullRequest {
         PullRequest {
+            open_checks: Some(Vec::new()),
+            conflicts: None,
+            bot: false,
             number,
             title: format!("PR {number}"),
             author: "claude".to_owned(),

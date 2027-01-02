@@ -142,6 +142,9 @@ fn branch(name: &str, worktree: Option<(&str, bool)>) -> Branch {
 
 fn pull(number: u64, head: &str) -> PullRequest {
     PullRequest {
+        open_checks: Some(Vec::new()),
+        conflicts: None,
+        bot: false,
         number,
         title: format!("PR {number}"),
         author: "claude".to_owned(),
