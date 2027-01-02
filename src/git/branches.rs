@@ -210,7 +210,7 @@ fn checkouts(repo: &Repository) -> Result<Vec<(Repository, bool)>, GitError> {
         checkouts.push((main, true));
     }
     let names = repo.worktrees().ctx("list worktrees")?;
-    for name in names.iter().filter_map(|n| n.ok().flatten()) {
+    for name in names.iter().filter_map(Result::ok) {
         let Ok(wt) = repo.find_worktree(name) else {
             continue;
         };
@@ -434,15 +434,12 @@ pub fn remove_worktree(
 fn registered_name(repo: &Repository, path: &Path) -> Option<String> {
     let wanted = canonical(path);
     let names = repo.worktrees().ok()?;
-    names
-        .iter()
-        .filter_map(|n| n.ok().flatten())
-        .find_map(|name| {
-            repo.find_worktree(name)
-                .ok()
-                .filter(|wt| canonical(wt.path()) == wanted)
-                .map(|_| name.to_owned())
-        })
+    names.iter().filter_map(Result::ok).find_map(|name| {
+        repo.find_worktree(name)
+            .ok()
+            .filter(|wt| canonical(wt.path()) == wanted)
+            .map(|_| name.to_owned())
+    })
 }
 
 /// Deletes the local branch `branch`, but only if it still points where the

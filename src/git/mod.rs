@@ -265,7 +265,9 @@ pub(crate) fn diff_to_workdir<'r>(
     let mut opts = DiffOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
-        .show_untracked_content(true);
+        .show_untracked_content(true)
+        // Only look: git2 would otherwise write file dates back to the index.
+        .update_index(false);
     let mut diff = repo
         .diff_tree_to_workdir_with_index(tree, Some(&mut opts))
         .ctx("diff the working tree")?;
