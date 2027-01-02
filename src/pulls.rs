@@ -18,7 +18,7 @@ use crate::config::{Config, Open};
 use crate::explain::agent::Groups;
 use crate::explain::{Explainer, Explanation};
 use crate::git::{self, diff::FileDiff};
-use crate::github::{OpenPulls, PullDetail, PullRequest};
+use crate::github::{ChecksRead, OpenPulls, PullDetail, PullRequest};
 use crate::highlight::sanitize;
 use crate::jobs::{self, describe};
 
@@ -124,7 +124,8 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
 
 /// The open pull requests, as JSON or a line each.
 fn list(ctx: &jobs::Context, json: bool) -> Result<String, String> {
-    let (repository, OpenPulls { total, pulls }) = jobs::open_pulls(ctx).map_err(jobs::refusal)?;
+    let (repository, OpenPulls { total, pulls }) =
+        jobs::open_pulls(ctx, ChecksRead::Each).map_err(jobs::refusal)?;
     if json {
         return to_json(&PullList {
             version: VERSION,

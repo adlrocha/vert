@@ -319,8 +319,8 @@ pub struct PullRequest {
     pub checks: Option<Checks>,
     /// What reviewers decided, or `None` when no review is needed or given.
     pub review: Option<Review>,
-    /// Checks that failed or still run; `None` when there are more checks
-    /// than vert reads.
+    /// Checks that failed or still run; `None` when they weren't asked for,
+    /// there are more than vert reads, or the token may not read one.
     pub open_checks: Option<Vec<OpenCheck>>,
     /// Whether it conflicts with its base, once GitHub has worked that out.
     pub conflicts: Option<bool>,
@@ -345,14 +345,14 @@ pub struct Client {
     token: Option<Token>,
 }
 
-/// The fields of a pull request the list shows. GitHub charges by connection, so
-/// reading the checks too costs at most 1 more point of the 5,000 an hour.
+/// The fields of a pull request the list shows. `$checks`: whether to
+/// read each check too, or only what they come to.
 const PULL_FIELDS: &str = "fragment Fields on PullRequest {
   number title url isDraft headRefName headRefOid baseRefName isCrossRepository
   updatedAt additions deletions reviewDecision
   author { __typename login }
   mergeable
-  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) {
+  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) @include(if: $checks) {
     totalCount
     nodes {
       ... on CheckRun { name status conclusion url: detailsUrl }
@@ -360,6 +360,15 @@ const PULL_FIELDS: &str = "fragment Fields on PullRequest {
     }
   } } } } }
 }";
+
+/// What to read of pull requests' checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksRead {
+    /// What they come to, for a list that is read over and over.
+    Summary,
+    /// Also each one that hasn't passed.
+    Each,
+}
 
 /// The open pull requests of a repository, as many as were asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,7 +379,8 @@ pub struct OpenPulls {
     pub pulls: Vec<PullRequest>,
 }
 
-const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) {
+const PULLS_QUERY: &str =
+    "query($owner: String!, $name: String!, $first: Int!, $checks: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
@@ -379,7 +389,8 @@ const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) 
   }
 }";
 
-const PULL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+const PULL_QUERY: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $checks: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) { ...Fields body state }
   }
@@ -454,7 +465,7 @@ impl From<Node> for PullRequest {
             .and_then(|c| c.commit.status_check_rollup);
         Self {
             checks: rollup.as_ref().and_then(|r| Checks::from_state(&r.state)),
-            open_checks: rollup.map_or_else(|| Some(Vec::new()), |r| r.contexts.open()),
+            open_checks: rollup.map_or_else(|| Some(Vec::new()), Rollup::open),
             conflicts: match n.mergeable.as_str() {
                 "CONFLICTING" => Some(true),
                 "MERGEABLE" => Some(false),
@@ -498,7 +509,18 @@ struct Commit {
 #[derive(Deserialize)]
 struct Rollup {
     state: String,
-    contexts: Contexts,
+    /// Left out unless asked for.
+    contexts: Option<Contexts>,
+}
+
+impl Rollup {
+    /// The checks that haven't passed, if all were read. None once GitHub says
+    /// they pass: a run it still lists was then superseded by a later one.
+    fn open(self) -> Option<Vec<OpenCheck>> {
+        let open = self.contexts?.open()?;
+        let passed = Checks::from_state(&self.state) == Some(Checks::Passing);
+        Some(if passed { Vec::new() } else { open })
+    }
 }
 
 #[derive(Deserialize)]
@@ -546,7 +568,7 @@ impl CheckNode {
 impl Contexts {
     /// The checks that haven't passed, unless some weren't read. Runs of the
     /// same name, as a workflow started again leaves them, count as one that
-    /// failed if any did, which is how GitHub sums them up too.
+    /// failed if any did.
     fn open(self) -> Option<Vec<OpenCheck>> {
         let nodes: Vec<_> = self.nodes.into_iter().flatten().collect();
         (self.total_count <= nodes.len())
@@ -643,14 +665,21 @@ impl Client {
         self
     }
 
-    /// Up to `limit` open pull requests of `slug`, most recently updated first.
+    /// Up to `limit` open pull requests of `slug`, most recently updated first,
+    /// with as much about their checks as `checks` says.
     ///
     /// # Errors
     /// Returns [`GhError`] when the request fails or GitHub refuses it.
-    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<OpenPulls, GhError> {
+    pub fn open_pulls(
+        &self,
+        slug: &Slug,
+        limit: u16,
+        checks: ChecksRead,
+    ) -> Result<OpenPulls, GhError> {
         let repo: PullsOf = self.query(
             PULLS_QUERY,
-            &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit}),
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit,
+                "checks": checks == ChecksRead::Each}),
             slug,
         )?;
         let Nodes { total_count, nodes } = repo.pull_requests;
@@ -668,7 +697,7 @@ impl Client {
     pub fn pull(&self, slug: &Slug, number: u64) -> Result<PullDetail, GhError> {
         let repo: PullOf = self.query(
             PULL_QUERY,
-            &serde_json::json!({"owner": slug.owner, "name": slug.name, "number": number}),
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "number": number, "checks": true}),
             slug,
         )?;
         let found = repo
@@ -1035,7 +1064,9 @@ mod tests {
     #[test]
     fn lists_open_pulls() {
         let (url, requests) = serve(vec![(200, vec![], PULLS_JSON.to_owned())]);
-        let OpenPulls { total, pulls } = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        let OpenPulls { total, pulls } = client(&url)
+            .open_pulls(&slug(), 20, ChecksRead::Each)
+            .expect("pulls");
         assert_eq!(total, 9, "more are open than were asked for");
         assert_eq!(pulls.len(), 2);
         let first = &pulls[0];
@@ -1085,6 +1116,7 @@ mod tests {
             req.contains("authorization: Bearer t0k") || req.contains("Authorization: Bearer t0k")
         );
         assert!(req.contains(r#""first":20"#), "{req}");
+        assert!(req.contains(r#""checks":true"#), "{req}");
     }
 
     #[test]
@@ -1101,14 +1133,17 @@ mod tests {
         ]);
         let c = client(&url);
         assert_eq!(
-            c.open_pulls(&slug(), 5),
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
             Err(GhError::Decode("Could not resolve".to_owned()))
         );
         assert_eq!(
-            c.open_pulls(&slug(), 5),
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
             Err(GhError::NotFound("o/r".to_owned()))
         );
-        assert!(matches!(c.open_pulls(&slug(), 5), Err(GhError::Decode(_))));
+        assert!(matches!(
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
+            Err(GhError::Decode(_))
+        ));
     }
 
     #[test]
@@ -1175,6 +1210,25 @@ mod tests {
         assert_eq!(open(101, queued), None);
         let unreadable = format!("{queued},null");
         assert_eq!(open(2, &unreadable), None, "the token may not read one");
+    }
+
+    #[test]
+    fn open_checks_agree_with_what_they_come_to() {
+        let open = |rollup: &str| {
+            serde_json::from_str::<Rollup>(rollup)
+                .expect("rollup")
+                .open()
+        };
+        let rerun = |state| {
+            format!(
+                r#"{{"state":"{state}","contexts":{{"totalCount":2,"nodes":[
+                {{"name":"a","status":"COMPLETED","conclusion":"FAILURE"}},
+                {{"name":"a","status":"COMPLETED","conclusion":"SUCCESS"}}]}}}}"#
+            )
+        };
+        assert_eq!(open(&rerun("SUCCESS")), Some(Vec::new()));
+        assert_eq!(open(&rerun("FAILURE")).map(|open| open.len()), Some(1));
+        assert_eq!(open(r#"{"state":"FAILURE"}"#), None, "not asked for");
     }
 
     #[test]
