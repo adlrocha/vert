@@ -306,7 +306,7 @@ mod tests {
 
         let files = load(&t.repo, Target::WorkingTree).expect("diff");
 
-        assert!(files.is_empty());
+        assert_eq!(files, []);
         assert!(index() == before, "the diff rewrote the index");
     }
 
