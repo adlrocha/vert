@@ -290,6 +290,27 @@ mod tests {
     }
 
     #[test]
+    fn reading_the_working_tree_leaves_the_index_alone() {
+        let t = TestRepo::new();
+        t.write("a.txt", "one\n");
+        t.commit("init");
+        // Same content with another date, which git may note down in the index.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(t.path().join("a.txt"))
+            .and_then(|file| file.set_modified(hour_ago))
+            .expect("date the file");
+        let index = || std::fs::read(t.repo.path().join("index")).expect("index");
+        let before = index();
+
+        let files = load(&t.repo, Target::WorkingTree).expect("diff");
+
+        assert!(files.is_empty());
+        assert!(index() == before, "the diff rewrote the index");
+    }
+
+    #[test]
     fn root_commit_diffs_against_empty_tree() {
         let t = TestRepo::new();
         t.write("a.txt", "hello\n");
