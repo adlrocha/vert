@@ -18,7 +18,7 @@ use crate::config::{Config, Open};
 use crate::explain::agent::Groups;
 use crate::explain::{Explainer, Explanation};
 use crate::git::{self, diff::FileDiff};
-use crate::github::{OpenPulls, PullDetail, PullRequest};
+use crate::github::{ChecksRead, OpenPulls, PullDetail, PullRequest};
 use crate::highlight::sanitize;
 use crate::jobs::{self, describe};
 
@@ -124,7 +124,8 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
 
 /// The open pull requests, as JSON or a line each.
 fn list(ctx: &jobs::Context, json: bool) -> Result<String, String> {
-    let (repository, OpenPulls { total, pulls }) = jobs::open_pulls(ctx).map_err(jobs::refusal)?;
+    let (repository, OpenPulls { total, pulls }) =
+        jobs::open_pulls(ctx, ChecksRead::Each).map_err(jobs::refusal)?;
     if json {
         return to_json(&PullList {
             version: VERSION,
@@ -208,8 +209,9 @@ mod tests {
             r#""number":3,"title":"Add n","url":"https://github.com/o/r/pull/3","isDraft":false,
             "headRefName":"agent/n","headRefOid":"{sha}","baseRefName":"main",
             "isCrossRepository":false,"updatedAt":"2026-10-13T10:00:00Z","additions":1,
-            "deletions":0,"reviewDecision":null,"author":{{"login":"claude"}},
-            "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}"#
+            "deletions":0,"reviewDecision":null,"author":{{"__typename":"User","login":"claude"}},
+            "mergeable":"MERGEABLE","commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{
+            "state":"SUCCESS","contexts":{{"totalCount":0,"nodes":[]}}}}}}}}]}}"#
         )
     }
 
@@ -282,6 +284,9 @@ mod tests {
         assert_eq!(first["base"], "main");
         assert_eq!(first["checks"], "passing");
         assert_eq!(first["review"], Value::Null);
+        assert_eq!(first["open_checks"], Value::Array(Vec::new()));
+        assert_eq!(first["conflicts"], false);
+        assert_eq!(first["bot"], false);
         assert_eq!(
             list(&ctx, false).expect("list"),
             "#3  agent/n  +1 −0  Add n\n"

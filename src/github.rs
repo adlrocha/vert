@@ -319,6 +319,13 @@ pub struct PullRequest {
     pub checks: Option<Checks>,
     /// What reviewers decided, or `None` when no review is needed or given.
     pub review: Option<Review>,
+    /// Checks that failed or still run; `None` when they weren't asked for,
+    /// there are more than vert reads, or the token may not read one.
+    pub open_checks: Option<Vec<OpenCheck>>,
+    /// Whether it conflicts with its base, once GitHub has worked that out.
+    pub conflicts: Option<bool>,
+    /// Whether an app opened it, such as Dependabot.
+    pub bot: bool,
 }
 
 /// The head commit of a branch, as the update check reads it.
@@ -338,13 +345,30 @@ pub struct Client {
     token: Option<Token>,
 }
 
-/// The fields of a pull request the list shows.
+/// The fields of a pull request the list shows. `$checks`: whether to
+/// read each check too, or only what they come to.
 const PULL_FIELDS: &str = "fragment Fields on PullRequest {
   number title url isDraft headRefName headRefOid baseRefName isCrossRepository
   updatedAt additions deletions reviewDecision
-  author { login }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  author { __typename login }
+  mergeable
+  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) @include(if: $checks) {
+    totalCount
+    nodes {
+      ... on CheckRun { name status conclusion url: detailsUrl }
+      ... on StatusContext { name: context state url: targetUrl }
+    }
+  } } } } }
 }";
+
+/// What to read of pull requests' checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksRead {
+    /// What they come to, for a list that is read over and over.
+    Summary,
+    /// Also each one that hasn't passed.
+    Each,
+}
 
 /// The open pull requests of a repository, as many as were asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,7 +379,8 @@ pub struct OpenPulls {
     pub pulls: Vec<PullRequest>,
 }
 
-const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) {
+const PULLS_QUERY: &str =
+    "query($owner: String!, $name: String!, $first: Int!, $checks: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
@@ -364,7 +389,8 @@ const PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) 
   }
 }";
 
-const PULL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+const PULL_QUERY: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $checks: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) { ...Fields body state }
   }
@@ -424,20 +450,28 @@ struct Node {
     additions: u64,
     deletions: u64,
     review_decision: Option<String>,
+    mergeable: String,
     author: Option<Login>,
     #[serde(default)]
     commits: Commits,
 }
 
 impl From<Node> for PullRequest {
-    fn from(n: Node) -> Self {
+    fn from(mut n: Node) -> Self {
+        let rollup = n
+            .commits
+            .nodes
+            .pop()
+            .and_then(|c| c.commit.status_check_rollup);
         Self {
-            checks: n
-                .commits
-                .nodes
-                .last()
-                .and_then(|c| c.commit.status_check_rollup.as_ref())
-                .and_then(|r| Checks::from_state(&r.state)),
+            checks: rollup.as_ref().and_then(|r| Checks::from_state(&r.state)),
+            open_checks: rollup.map_or_else(|| Some(Vec::new()), Rollup::open),
+            conflicts: match n.mergeable.as_str() {
+                "CONFLICTING" => Some(true),
+                "MERGEABLE" => Some(false),
+                _ => None,
+            },
+            bot: n.author.as_ref().is_some_and(|a| a.kind == "Bot"),
             review: n.review_decision.as_deref().and_then(Review::from_decision),
             number: n.number,
             title: n.title,
@@ -475,11 +509,99 @@ struct Commit {
 #[derive(Deserialize)]
 struct Rollup {
     state: String,
+    /// Left out unless asked for.
+    contexts: Option<Contexts>,
+}
+
+impl Rollup {
+    /// The checks that haven't passed, if all were read. Empty once GitHub says
+    /// they pass: a run it still lists was then superseded by a later one.
+    fn open(self) -> Option<Vec<OpenCheck>> {
+        let open = self.contexts?.open()?;
+        let passed = Checks::from_state(&self.state) == Some(Checks::Passing);
+        Some(if passed { Vec::new() } else { open })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Contexts {
+    total_count: usize,
+    /// Null for a check the token may not read.
+    nodes: Vec<Option<CheckNode>>,
+}
+
+/// A check run, which has a `status` and, once it ended, a `conclusion`;
+/// or a commit status, which has a `state`.
+#[derive(Deserialize)]
+struct CheckNode {
+    name: String,
+    status: Option<String>,
+    conclusion: Option<String>,
+    state: Option<String>,
+    url: Option<String>,
+}
+
+impl CheckNode {
+    /// How it stands, or `None` when it passed or was skipped.
+    fn open(self) -> Option<OpenCheck> {
+        let failed = match (&self.state, self.status.as_deref()) {
+            (Some(state), _) => match Checks::from_state(state) {
+                Some(Checks::Passing) => return None,
+                Some(Checks::Pending) => false,
+                Some(Checks::Failing) | None => true,
+            },
+            (None, Some("COMPLETED")) => match self.conclusion.as_deref() {
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => return None,
+                _ => true,
+            },
+            (None, _) => false,
+        };
+        Some(OpenCheck {
+            name: self.name,
+            failed,
+            url: self.url.filter(|url| !url.is_empty()),
+        })
+    }
+}
+
+impl Contexts {
+    /// The checks that haven't passed, unless some weren't read. Runs of the
+    /// same name, as a workflow started again leaves them, count as one that
+    /// failed if any did.
+    fn open(self) -> Option<Vec<OpenCheck>> {
+        let nodes: Vec<_> = self.nodes.into_iter().flatten().collect();
+        (self.total_count <= nodes.len())
+            .then(|| nodes.into_iter().filter_map(CheckNode::open))
+            .map(|open| {
+                open.fold(Vec::new(), |mut kept: Vec<OpenCheck>, check| {
+                    match kept.iter_mut().find(|k| k.name == check.name) {
+                        Some(same) if check.failed && !same.failed => *same = check,
+                        Some(_) => {}
+                        None => kept.push(check),
+                    }
+                    kept
+                })
+            })
+    }
+}
+
+/// A check of a pull request's head commit that hasn't passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenCheck {
+    /// Its name, as GitHub shows it.
+    pub name: String,
+    /// Whether it failed; else it is still running.
+    pub failed: bool,
+    /// Its page, if it has one.
+    pub url: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Login {
     login: String,
+    #[serde(rename = "__typename")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -543,14 +665,21 @@ impl Client {
         self
     }
 
-    /// Up to `limit` open pull requests of `slug`, most recently updated first.
+    /// Up to `limit` open pull requests of `slug`, most recently updated first,
+    /// with as much about their checks as `checks` says.
     ///
     /// # Errors
     /// Returns [`GhError`] when the request fails or GitHub refuses it.
-    pub fn open_pulls(&self, slug: &Slug, limit: u16) -> Result<OpenPulls, GhError> {
+    pub fn open_pulls(
+        &self,
+        slug: &Slug,
+        limit: u16,
+        checks: ChecksRead,
+    ) -> Result<OpenPulls, GhError> {
         let repo: PullsOf = self.query(
             PULLS_QUERY,
-            &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit}),
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "first": limit,
+                "checks": checks == ChecksRead::Each}),
             slug,
         )?;
         let Nodes { total_count, nodes } = repo.pull_requests;
@@ -568,7 +697,7 @@ impl Client {
     pub fn pull(&self, slug: &Slug, number: u64) -> Result<PullDetail, GhError> {
         let repo: PullOf = self.query(
             PULL_QUERY,
-            &serde_json::json!({"owner": slug.owner, "name": slug.name, "number": number}),
+            &serde_json::json!({"owner": slug.owner, "name": slug.name, "number": number, "checks": true}),
             slug,
         )?;
         let found = repo
@@ -803,10 +932,17 @@ mod tests {
         {"number":7,"title":"Fix auth","url":"https://github.com/o/r/pull/7","isDraft":true,"headRefName":"agent/auth",
          "headRefOid":"a1b2c3d","baseRefName":"main","reviewDecision":"CHANGES_REQUESTED",
          "isCrossRepository":false,"updatedAt":"2026-10-13T10:00:00Z",
-         "additions":12,"deletions":3,"author":{"login":"claude"},
-         "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
+         "additions":12,"deletions":3,"author":{"__typename":"Bot","login":"claude"},"mergeable":"CONFLICTING",
+         "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":7,"nodes":[
+           {"name":"lint","status":"COMPLETED","conclusion":"SUCCESS","url":"https://ci/1"},
+           {"name":"docs","status":"COMPLETED","conclusion":"SKIPPED","url":null},
+           {"name":"test","status":"COMPLETED","conclusion":"TIMED_OUT","url":"https://ci/2"},
+           {"name":"e2e","status":"IN_PROGRESS","conclusion":null,"url":""},
+           {"name":"deploy","state":"ERROR","url":null},
+           {"name":"scan","state":"PENDING","url":null},
+           {"name":"cla","state":"SUCCESS","url":null}]}}}}]}},
         {"number":5,"title":"Ghost","url":"https://github.com/o/r/pull/5","isDraft":false,"headRefName":"x",
-         "headRefOid":"b2c3d4e","baseRefName":"dev","reviewDecision":null,
+         "headRefOid":"b2c3d4e","baseRefName":"dev","reviewDecision":null,"mergeable":"UNKNOWN",
          "isCrossRepository":true,"updatedAt":"bad","additions":0,"deletions":0,
          "author":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]}}}}"#;
 
@@ -928,7 +1064,9 @@ mod tests {
     #[test]
     fn lists_open_pulls() {
         let (url, requests) = serve(vec![(200, vec![], PULLS_JSON.to_owned())]);
-        let OpenPulls { total, pulls } = client(&url).open_pulls(&slug(), 20).expect("pulls");
+        let OpenPulls { total, pulls } = client(&url)
+            .open_pulls(&slug(), 20, ChecksRead::Each)
+            .expect("pulls");
         assert_eq!(total, 9, "more are open than were asked for");
         assert_eq!(pulls.len(), 2);
         let first = &pulls[0];
@@ -953,6 +1091,24 @@ mod tests {
         assert_eq!(pulls[1].updated, 0);
         assert_eq!(first.checks, Some(Checks::Failing));
         assert_eq!(pulls[1].checks, None, "no checks ran");
+        assert_eq!(pulls[1].open_checks, Some(Vec::new()));
+        let open: Vec<_> = first
+            .open_checks
+            .iter()
+            .flatten()
+            .map(|c| (c.name.as_str(), c.failed, c.url.as_deref()))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                ("test", true, Some("https://ci/2")),
+                ("e2e", false, None),
+                ("deploy", true, None),
+                ("scan", false, None),
+            ]
+        );
+        assert_eq!((first.conflicts, pulls[1].conflicts), (Some(true), None));
+        assert!(first.bot && !pulls[1].bot);
 
         let req = requests.recv().expect("request");
         assert!(req.starts_with("POST /graphql"), "{req}");
@@ -960,6 +1116,7 @@ mod tests {
             req.contains("authorization: Bearer t0k") || req.contains("Authorization: Bearer t0k")
         );
         assert!(req.contains(r#""first":20"#), "{req}");
+        assert!(req.contains(r#""checks":true"#), "{req}");
     }
 
     #[test]
@@ -976,14 +1133,17 @@ mod tests {
         ]);
         let c = client(&url);
         assert_eq!(
-            c.open_pulls(&slug(), 5),
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
             Err(GhError::Decode("Could not resolve".to_owned()))
         );
         assert_eq!(
-            c.open_pulls(&slug(), 5),
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
             Err(GhError::NotFound("o/r".to_owned()))
         );
-        assert!(matches!(c.open_pulls(&slug(), 5), Err(GhError::Decode(_))));
+        assert!(matches!(
+            c.open_pulls(&slug(), 5, ChecksRead::Summary),
+            Err(GhError::Decode(_))
+        ));
     }
 
     #[test]
@@ -1038,12 +1198,69 @@ mod tests {
     }
 
     #[test]
+    fn says_when_not_every_check_was_read() {
+        let open = |total: usize, nodes: &str| {
+            let json = format!(r#"{{"totalCount":{total},"nodes":[{nodes}]}}"#);
+            serde_json::from_str::<Contexts>(&json)
+                .expect("contexts")
+                .open()
+        };
+        let queued = r#"{"name":"a","status":"QUEUED"}"#;
+        assert_eq!(open(1, queued).map(|open| open.len()), Some(1));
+        assert_eq!(open(101, queued), None);
+        let unreadable = format!("{queued},null");
+        assert_eq!(open(2, &unreadable), None, "the token may not read one");
+    }
+
+    #[test]
+    fn open_checks_agree_with_what_they_come_to() {
+        let open = |rollup: &str| {
+            serde_json::from_str::<Rollup>(rollup)
+                .expect("rollup")
+                .open()
+        };
+        let rerun = |state| {
+            format!(
+                r#"{{"state":"{state}","contexts":{{"totalCount":2,"nodes":[
+                {{"name":"a","status":"COMPLETED","conclusion":"FAILURE"}},
+                {{"name":"a","status":"COMPLETED","conclusion":"SUCCESS"}}]}}}}"#
+            )
+        };
+        assert_eq!(open(&rerun("SUCCESS")), Some(Vec::new()));
+        assert_eq!(open(&rerun("FAILURE")).map(|open| open.len()), Some(1));
+        assert_eq!(open(r#"{"state":"FAILURE"}"#), None, "not asked for");
+    }
+
+    #[test]
+    fn names_a_check_that_ran_twice_once() {
+        let run = |status: &str, conclusion: &str| {
+            format!(r#"{{"name":"a","status":"{status}","conclusion":"{conclusion}"}}"#)
+        };
+        let (failed, running) = (run("COMPLETED", "FAILURE"), run("QUEUED", ""));
+        for nodes in [[&failed, &running, &failed], [&running, &failed, &running]] {
+            let json = format!(
+                r#"{{"totalCount":3,"nodes":[{}]}}"#,
+                nodes.map(String::as_str).join(",")
+            );
+            let contexts: Contexts = serde_json::from_str(&json).expect("contexts");
+            let open = contexts.open().expect("all read");
+            assert_eq!(
+                open.iter()
+                    .map(|c| (c.name.as_str(), c.failed))
+                    .collect::<Vec<_>>(),
+                [("a", true)]
+            );
+        }
+    }
+
+    #[test]
     fn reads_one_pull_request() {
         let found = r#"{"data":{"repository":{"pullRequest":{"number":7,"title":"Fix auth",
             "url":"https://github.com/o/r/pull/7","isDraft":false,"headRefName":"agent/auth",
             "headRefOid":"a1b2c3d","baseRefName":"main","isCrossRepository":false,
             "updatedAt":"2026-10-13T10:00:00Z","additions":1,"deletions":2,
-            "reviewDecision":"APPROVED","author":{"login":"claude"},
+            "reviewDecision":"APPROVED","author":{"__typename":"User","login":"claude"},
+            "mergeable":"MERGEABLE",
             "commits":{"nodes":[]},"body":"Why","state":"MERGED"}}}}"#;
         let missing = r#"{"data":{"repository":{"pullRequest":null}},
             "errors":[{"message":"Could not resolve to a PullRequest"}]}"#;
@@ -1058,6 +1275,10 @@ mod tests {
             ("Why", PullState::Merged)
         );
         assert_eq!(detail.pull.review, Some(Review::Approved));
+        assert_eq!(
+            (detail.pull.conflicts, detail.pull.bot),
+            (Some(false), false)
+        );
         assert_eq!(detail.pull.head_sha, "a1b2c3d");
         assert!(requests.recv().expect("request").contains("\"number\":7"));
         assert_eq!(
