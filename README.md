@@ -225,7 +225,8 @@ away) and the `repository` (`owner/name`):
   branches), `head_sha`, `url`, `fork`, `updated` (Unix seconds), `added` and
   `removed` (lines), `checks` (`passing`, `failing`, `pending` or null),
   `open_checks` (each check that failed or still runs, with its `name`,
-  `failed` and `url`; null when there are more checks than vert reads),
+  `failed` and `url` (null when it has none); null when there are more checks
+  than vert reads, or some your token may not read),
   `conflicts` with the base (null while GitHub works it out), `bot` (whether
   an app opened it) and `review` (`approved`, `changes_requested`, `required`
   or null).

@@ -208,8 +208,9 @@ mod tests {
             r#""number":3,"title":"Add n","url":"https://github.com/o/r/pull/3","isDraft":false,
             "headRefName":"agent/n","headRefOid":"{sha}","baseRefName":"main",
             "isCrossRepository":false,"updatedAt":"2026-10-13T10:00:00Z","additions":1,
-            "deletions":0,"reviewDecision":null,"author":{{"login":"claude"}},
-            "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}"#
+            "deletions":0,"reviewDecision":null,"author":{{"__typename":"User","login":"claude"}},
+            "mergeable":"MERGEABLE","commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{
+            "state":"SUCCESS","contexts":{{"totalCount":0,"nodes":[]}}}}}}}}]}}"#
         )
     }
 
@@ -283,7 +284,7 @@ mod tests {
         assert_eq!(first["checks"], "passing");
         assert_eq!(first["review"], Value::Null);
         assert_eq!(first["open_checks"], Value::Array(Vec::new()));
-        assert_eq!(first["conflicts"], Value::Null);
+        assert_eq!(first["conflicts"], false);
         assert_eq!(first["bot"], false);
         assert_eq!(
             list(&ctx, false).expect("list"),
