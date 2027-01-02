@@ -514,7 +514,7 @@ struct Rollup {
 }
 
 impl Rollup {
-    /// The checks that haven't passed, if all were read. None once GitHub says
+    /// The checks that haven't passed, if all were read. Empty once GitHub says
     /// they pass: a run it still lists was then superseded by a later one.
     fn open(self) -> Option<Vec<OpenCheck>> {
         let open = self.contexts?.open()?;
